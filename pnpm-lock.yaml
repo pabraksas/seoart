@@ -17,6 +17,15 @@ importers:
 
   apps/web:
     dependencies:
+      '@seobot/auth':
+        specifier: workspace:*
+        version: link:../../packages/auth
+      '@seobot/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@seobot/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
       next:
         specifier: 16.4.6
         version: 16.4.6(@types/node@22.20.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)

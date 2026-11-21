@@ -1,5 +1,6 @@
 import Link from 'next/link';
 
+import { authCopy } from '@/lib/auth-copy';
 import { copy } from '@/lib/copy';
 
 export default function HomePage() {
@@ -16,6 +17,16 @@ export default function HomePage() {
         >
           {copy.home.cta}
         </Link>
+
+        {/* Ссылки входа: строк нет в copy.ts — он следующий на переезд в словари. */}
+        <p className="flex items-center gap-6 text-sm text-neutral-600">
+          <Link href="/login" className="font-medium text-neutral-900 underline">
+            {authCopy.nav.login}
+          </Link>
+          <Link href="/register" className="font-medium text-neutral-900 underline">
+            {authCopy.nav.register}
+          </Link>
+        </p>
       </section>
 
       <section className="space-y-6">

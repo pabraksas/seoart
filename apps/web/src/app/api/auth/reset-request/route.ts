@@ -1,0 +1,24 @@
+/**
+ * POST /api/auth/reset-request — письмо со ссылкой на смену пароля.
+ *
+ * Ответ одинаковый для известного и неизвестного адреса: иначе ручка стала бы
+ * справочником «кто у нас зарегистрирован». Молча не делать ничего, но
+ * улыбнуться — это правило `requestPasswordReset`.
+ */
+
+import { requestPasswordReset } from '@seobot/auth';
+import { getDb } from '@seobot/db';
+import type { NextRequest } from 'next/server';
+import { fail, ok, readFields } from '@/lib/auth-request';
+
+export async function POST(request: NextRequest): Promise<Response> {
+  const fields = await readFields(request);
+
+  try {
+    await requestPasswordReset(getDb(), fields.email ?? '');
+  } catch (error) {
+    return fail(request, error, '/reset-password');
+  }
+
+  return ok(request, '/reset-password?sent=1', { sent: true });
+}
