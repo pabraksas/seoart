@@ -4,6 +4,17 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "scheduler": "tsx src/scheduler.ts",
+    "enqueue:ping": "tsx scripts/enqueue-ping.ts",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@seobot/shared": "workspace:*",
+    "bullmq": "6.7.8",
+    "ioredis": "6.0.0"
+  },
+  "devDependencies": {
+    "tsx": "4.20.6"
   }
 }

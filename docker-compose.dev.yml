@@ -75,17 +75,17 @@ services:
 
   web:
     <<: *app
-    command: sh -c "pnpm install && pnpm --filter @seobot/web dev"
+    command: sh -c "pnpm install && exec pnpm --filter @seobot/web dev"
     ports:
       - "${WEB_PORT:-3000}:3000"
 
   worker:
     <<: *app
-    command: sh -c "pnpm install && pnpm --filter @seobot/worker dev"
+    command: sh -c "pnpm install && exec pnpm --filter @seobot/worker dev"
 
   scheduler:
     <<: *app
-    command: sh -c "pnpm install && pnpm --filter @seobot/worker scheduler"
+    command: sh -c "pnpm install && exec pnpm --filter @seobot/worker scheduler"
 
 volumes:
   pgdata:

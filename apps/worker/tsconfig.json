@@ -4,5 +4,8 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts"]
+  // Скрипты (enqueue:ping) проверяем вместе с src: они часть пакета и тоже
+  // ходят в очередь, а не «одноразовый код на один прогон».
+  "include": ["src/**/*.ts", "scripts/**/*.ts"],
+  "exclude": ["node_modules"]
 }

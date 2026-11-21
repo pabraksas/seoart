@@ -5,3 +5,5 @@ packages:
 # Сборочные скрипты, которым разрешено выполняться при установке.
 allowBuilds:
   esbuild: true
+  # Опциональный нативный ускоритель msgpackr: без него работает чистый JS.
+  msgpackr-extract: false
