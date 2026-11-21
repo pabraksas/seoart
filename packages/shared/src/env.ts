@@ -1,0 +1,118 @@
+/**
+ * Строгая валидация переменных окружения (полный список — в .env.example).
+ *
+ * Логика одна: приложение не стартует с кривым окружением. Ошибку бросаем на
+ * старте с перечнем проблем по каждой переменной, а не получаем `undefined`
+ * в случайном месте через час работы воркера.
+ */
+
+import { z } from 'zod';
+
+type EnvIssue = z.ZodError['issues'][number];
+
+/**
+ * Пустая строка в `.env` (например `SMTP_USER=`) означает «не задано»,
+ * а не «значение — пустая строка». Приводим к undefined, чтобы сработали
+ * default'ы и `.optional()`.
+ */
+const emptyToUndefined = (value: unknown): unknown =>
+  typeof value === 'string' && value.trim() === '' ? undefined : value;
+
+/** Порт приходит строкой из env; наружу отдаём целое число. */
+const portFromEnv = (fallback: number) =>
+  z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ error: 'ожидалось число, например 3000' })
+      .int({ error: 'ожидалось целое число' })
+      .min(1, { error: 'порт должен быть больше 0' })
+      .max(65535, { error: 'порт должен быть меньше 65536' })
+      .default(fallback),
+  );
+
+const envSchema = z.object({
+  NODE_ENV: z.preprocess(
+    emptyToUndefined,
+    z.enum(['development', 'test', 'production'], {
+      error: 'допустимы development | test | production',
+    }).default('development'),
+  ),
+  LOG_LEVEL: z.preprocess(
+    emptyToUndefined,
+    z.enum(['debug', 'info', 'warn', 'error'], {
+      error: 'допустимы debug | info | warn | error',
+    }).default('info'),
+  ),
+  DATABASE_URL: z.url({ error: 'ожидался URL, например postgres://user:pass@host:5432/db' }),
+  REDIS_URL: z.url({ error: 'ожидался URL, например redis://host:6379' }),
+  SMTP_HOST: z.string().min(1, { error: 'ожидалось непустое значение хоста' }),
+  SMTP_PORT: portFromEnv(1025),
+  SMTP_USER: z.preprocess(emptyToUndefined, z.string().optional()),
+  SMTP_PASSWORD: z.preprocess(emptyToUndefined, z.string().optional()),
+  MAIL_FROM: z.email({ error: 'ожидался email, например no-reply@example.com' }),
+  APP_URL: z.url({ error: 'ожидался URL, например http://localhost:3000' }),
+  SESSION_SECRET: z.string().min(32, {
+    error: 'нужно не менее 32 символов, сгенерировать: openssl rand -hex 32',
+  }),
+  WEB_PORT: portFromEnv(3000),
+});
+
+/** Валидированный набор переменных окружения. */
+export type Env = z.infer<typeof envSchema>;
+
+/** Источник значений: process.env или то, что передал вызывающий код. */
+export type EnvSource = Record<string, string | undefined>;
+
+/**
+ * Переменная не задана — то её вовсе нет, то пришла пустой строкой.
+ * Смотрим в исходник, потому что по самой zod-issue отличить «нет значения»
+ * от «значение не подошло» нельзя: payload почти одинаков.
+ * Вложенных полей в схеме нет, поэтому путь из одного сегмента — это имя
+ * переменной; для остальных путей причину отдаём текстом zod.
+ */
+function isNotSet(issue: EnvIssue, source: EnvSource): boolean {
+  if (issue.path.length !== 1) {
+    return false;
+  }
+  const raw = source[issue.path.map(String).join('.')];
+  return raw === undefined || raw.trim() === '';
+}
+
+function formatIssue(issue: EnvIssue, source: EnvSource): string {
+  const path = issue.path.map(String).join('.');
+  const label = path === '' ? 'окружение' : path;
+  const reason = isNotSet(issue, source) ? 'переменная не задана' : issue.message;
+  return `  - ${label}: ${reason}`;
+}
+
+/**
+ * Проверить окружение и вернуть типизованный объект.
+ * Чистая функция: источник передаётся аргументом, process.env только по умолчанию.
+ *
+ * @throws Error со списком невалидных или отсутствующих переменных.
+ */
+export function parseEnv(source: EnvSource = process.env): Env {
+  const result = envSchema.safeParse(source);
+  if (result.success) {
+    return result.data;
+  }
+  const problems = result.error.issues.map((issue) => formatIssue(issue, source)).join('\n');
+  throw new Error(
+    `Окружение не прошло проверку:\n${problems}\n` +
+      'Полный список переменных и примеры — в .env.example',
+  );
+}
+
+let cached: Env | undefined;
+
+/**
+ * Окружение процесса: расшифровывается один раз при первом обращении
+ * и дальше переиспользуется. Бросает ту же ошибку, что и `parseEnv`.
+ */
+export function getEnv(): Env {
+  if (cached !== undefined) {
+    return cached;
+  }
+  cached = parseEnv();
+  return cached;
+}
