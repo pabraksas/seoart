@@ -1,25 +1,36 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 
-import { copy } from '@/lib/copy';
 import { PASSWORD_MIN_LENGTH } from '@seobot/shared';
-import { Alert, AuthForm, AuthShell, Field, HiddenField, SubmitButton } from '@/components/auth-form';
-import { authCopy, authErrorText } from '@/lib/auth-copy';
+import {
+  Alert,
+  AuthForm,
+  AuthShell,
+  Field,
+  HiddenField,
+  SubmitButton,
+} from '@/components/auth-form';
+import { authErrorText, getDictionary, type Dictionary } from '@/lib/i18n';
 import { param, type SearchParams } from '@/lib/search-params';
 
-export const metadata: Metadata = {
-  title: `${authCopy.reset.requestHeading} · ${copy.product.name}`,
-};
+export async function generateMetadata({
+  searchParams,
+}: {
+  readonly searchParams: SearchParams;
+}): Promise<Metadata> {
+  const dictionary = await getDictionary(await searchParams);
+  return { title: `${dictionary.auth.reset.requestHeading} · ${dictionary.product.name}` };
+}
 
 // Режим страницы (просить email или новый пароль) диктует `?token=`.
 export const instant = false;
 
 /** Ссылка на вход — одна на оба режима страницы. */
-function BackToLogin() {
+function BackToLogin({ dictionary }: { readonly dictionary: Dictionary }) {
   return (
     <p className="text-sm text-neutral-500">
       <Link href="/login" className="font-medium text-neutral-900 underline">
-        {authCopy.reset.backToLogin}
+        {dictionary.auth.reset.backToLogin}
       </Link>
     </p>
   );
@@ -32,12 +43,13 @@ function BackToLogin() {
  */
 export default async function ResetPasswordPage({ searchParams }: { searchParams: SearchParams }) {
   const query = await searchParams;
+  const dictionary = await getDictionary(query);
   const token = param(query.token);
-  const error = authErrorText(param(query.error));
+  const error = authErrorText(dictionary, param(query.error));
 
   if (token !== undefined) {
     return (
-      <AuthShell title={authCopy.reset.confirmHeading} lead={authCopy.reset.confirmLead}>
+      <AuthShell title={dictionary.auth.reset.confirmHeading} lead={dictionary.auth.reset.confirmLead}>
         {error === null ? null : <Alert tone="error">{error}</Alert>}
 
         <AuthForm action="/api/auth/reset-confirm">
@@ -45,46 +57,46 @@ export default async function ResetPasswordPage({ searchParams }: { searchParams
           <Field
             name="password"
             type="password"
-            label={authCopy.reset.newPasswordLabel}
-            hint={authCopy.reset.passwordHint}
+            label={dictionary.auth.reset.newPasswordLabel}
+            hint={dictionary.auth.reset.passwordHint}
             autoComplete="new-password"
             minLength={PASSWORD_MIN_LENGTH}
           />
-          <SubmitButton label={authCopy.reset.submitConfirm} />
+          <SubmitButton label={dictionary.auth.reset.submitConfirm} />
         </AuthForm>
 
-        <p className="text-sm text-neutral-600">{authCopy.reset.sentBody}</p>
-        <BackToLogin />
+        <p className="text-sm text-neutral-600">{dictionary.auth.reset.sentBody}</p>
+        <BackToLogin dictionary={dictionary} />
       </AuthShell>
     );
   }
 
   if (param(query.sent) === '1') {
     return (
-      <AuthShell title={authCopy.reset.sentTitle} lead={authCopy.reset.sentBody}>
-        <Alert tone="success">{authCopy.reset.sentBody}</Alert>
-        <BackToLogin />
+      <AuthShell title={dictionary.auth.reset.sentTitle} lead={dictionary.auth.reset.sentBody}>
+        <Alert tone="success">{dictionary.auth.reset.sentBody}</Alert>
+        <BackToLogin dictionary={dictionary} />
       </AuthShell>
     );
   }
 
   return (
-    <AuthShell title={authCopy.reset.requestHeading} lead={authCopy.reset.requestLead}>
+    <AuthShell title={dictionary.auth.reset.requestHeading} lead={dictionary.auth.reset.requestLead}>
       {error === null ? null : <Alert tone="error">{error}</Alert>}
 
       <AuthForm action="/api/auth/reset-request">
         <Field
           name="email"
           type="email"
-          label={authCopy.reset.emailLabel}
-          placeholder={authCopy.register.emailPlaceholder}
+          label={dictionary.auth.reset.emailLabel}
+          placeholder={dictionary.auth.register.emailPlaceholder}
           autoComplete="email"
         />
-        <SubmitButton label={authCopy.reset.submit} />
+        <SubmitButton label={dictionary.auth.reset.submit} />
       </AuthForm>
 
-      <p className="text-sm text-neutral-600">{authCopy.reset.sentBody}</p>
-      <BackToLogin />
+      <p className="text-sm text-neutral-600">{dictionary.auth.reset.sentBody}</p>
+      <BackToLogin dictionary={dictionary} />
     </AuthShell>
   );
 }

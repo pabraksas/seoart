@@ -1,7 +1,7 @@
-import type { LegalPageCopy } from '@/lib/copy';
+import type { LegalCopy } from '@/lib/i18n';
 
 /** Юридическая страница: заголовок, подводка и абзацы. Используется для terms и privacy. */
-export function LegalPage({ page }: { page: LegalPageCopy }) {
+export function LegalPage({ page }: { readonly page: LegalCopy }) {
   return (
     <article className="max-w-2xl space-y-6">
       <h1 className="text-4xl font-semibold tracking-tight">{page.heading}</h1>

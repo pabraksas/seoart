@@ -1,13 +1,22 @@
 import type { Metadata } from 'next';
 
 import { LegalPage } from '@/components/legal-page';
-import { copy } from '@/lib/copy';
+import { getDictionary } from '@/lib/i18n';
+import { type SearchParams } from '@/lib/search-params';
 
-export const metadata: Metadata = {
-  title: `${copy.terms.heading} · ${copy.product.name}`,
-  description: copy.terms.lead,
-};
+export async function generateMetadata({
+  searchParams,
+}: {
+  readonly searchParams: SearchParams;
+}): Promise<Metadata> {
+  const dictionary = await getDictionary(await searchParams);
+  return {
+    title: `${dictionary.terms.heading} · ${dictionary.product.name}`,
+    description: dictionary.terms.lead,
+  };
+}
 
-export default function TermsPage() {
-  return <LegalPage page={copy.terms} />;
+export default async function TermsPage({ searchParams }: { searchParams: SearchParams }) {
+  const dictionary = await getDictionary(await searchParams);
+  return <LegalPage page={dictionary.terms} />;
 }

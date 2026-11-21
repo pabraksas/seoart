@@ -1,0 +1,223 @@
+/**
+ * Английский словарь — источник истины для типа `Dictionary`.
+ *
+ * Структура выведена отсюда (`type Dictionary = typeof en`), поэтому любой
+ * пропущенный или лишний ключ в `ru.ts` ловит TypeScript: ключи обязаны
+ * совпасть, иначе файл не соберётся.
+ *
+ * Строки интерфейса живут только в `en.ts` и `ru.ts`. В JSX и на страницах
+ * своих строк не пишем: страницы берут текст из словаря.
+ *
+ * Названия тарифов и лимиты — стартовая гипотеза из docs/design/mvp-design.md
+ * (раздел 9 «Кредиты, тарифы, оплата»), меняются без релиза.
+ */
+import type { AppErrorCode } from '@seobot/shared';
+
+export const en = {
+  meta: {
+    title: 'SEObot — the AI agent that runs your SEO blog',
+    description:
+      'Point the agent at your site: it crawls the pages, builds a content plan and writes SEO articles you publish through the API.',
+  },
+
+  product: {
+    name: 'SEObot',
+  },
+
+  nav: {
+    home: 'Home',
+    pricing: 'Pricing',
+    login: 'Log in',
+    register: 'Create account',
+    logout: 'Log out',
+    /** Подпись группы переключателя языка для скринридеров. */
+    localeLabel: 'Language',
+    /** Кнопки переключателя: код языка одинаков в обоих словарях. */
+    localeNames: {
+      en: 'EN',
+      ru: 'RU',
+    },
+  },
+
+  home: {
+    heading: 'Your SEO blog runs itself',
+    subheading:
+      'Give the agent one URL. It studies your site, decides which topics deserve an article and writes them — you take the finished text through the API.',
+    cta: 'See pricing',
+    howItWorksHeading: 'How it works',
+    steps: [
+      {
+        title: '1. Crawl the site',
+        text: 'The agent walks through your pages, learns what you offer, which words you use and where the gaps are.',
+      },
+      {
+        title: '2. Content plan',
+        text: 'Ideas and keywords become an ordered plan: which article answers which question, and in what order to publish it.',
+      },
+      {
+        title: '3. Articles through the API',
+        text: 'Finished articles come back with a slug, headings, tables and internal links. Pull them over REST and publish where you like.',
+      },
+    ],
+  },
+
+  pricing: {
+    heading: 'Pricing',
+    subheading:
+      'Every plan starts with a free trial — one article, no card. A generation spends one credit; a failed run gives it back.',
+    note: 'Prices and limits are a starting hypothesis and may change without a release.',
+    articlesLabel: 'Articles',
+    projectsLabel: 'Projects',
+    plans: [
+      {
+        name: 'Free',
+        price: '$0',
+        period: '/ month',
+        articles: '1 article',
+        projects: '1 project',
+        cta: 'Start free',
+        highlighted: false,
+      },
+      {
+        name: 'Starter',
+        price: '$49',
+        period: '/ month',
+        articles: '30 articles',
+        projects: '1 project',
+        cta: 'Choose Starter',
+        highlighted: true,
+      },
+      {
+        name: 'Growth',
+        price: '$99',
+        period: '/ month',
+        articles: '100 articles',
+        projects: '3 projects',
+        cta: 'Choose Growth',
+        highlighted: false,
+      },
+    ],
+  },
+
+  terms: {
+    heading: 'Terms of service',
+    lead: 'Plain-language draft. This page is a placeholder: the legal text is written before the first paying customer.',
+    paragraphs: [
+      'You sign up for an account, pick a plan and get a monthly credit balance. Starting an article generation spends one credit; a generation that fails returns it. Credits do not roll over between periods.',
+      'You keep ownership of the content you publish and are responsible for what your site publishes. Automated generations are filtered, but the final call to publish is yours.',
+      'We may change prices and limits with notice, and may suspend an account that abuses the service — mass sign-ups, scraping beyond the agreed limits, or content that breaks the law.',
+    ],
+  },
+
+  privacy: {
+    heading: 'Privacy policy',
+    lead: 'Plain-language draft. This page is a placeholder: the legal text is written before the first paying customer.',
+    paragraphs: [
+      'We store what the service needs to run: your email, the sites you add, the content plans and articles they generate, and billing records from our payment provider.',
+      'Crawled pages and generated drafts are processed by third-party language models on our behalf. We do not sell your data and do not use it to train other customers’ content.',
+      'You can export or delete a project at any time; deleting an account removes its content apart from records we must keep by law, such as invoices.',
+    ],
+  },
+
+  footer: {
+    rights: '© 2026 SEObot. All rights reserved.',
+    terms: 'Terms',
+    privacy: 'Privacy',
+  },
+
+  auth: {
+    register: {
+      heading: 'Create your account',
+      lead: 'One account, one trial credit, no card. Confirm your email to start publishing.',
+      emailLabel: 'Email',
+      emailPlaceholder: 'you@example.com',
+      passwordLabel: 'Password',
+      passwordHint: 'At least 10 characters.',
+      submit: 'Create account',
+      mailHint: 'We send a confirmation link to your inbox — click it before logging in.',
+      trouble: 'Already have an account?',
+      signIn: 'Log in',
+    },
+
+    login: {
+      heading: 'Log in',
+      lead: 'Sessions last 30 days and live in an http-only cookie.',
+      emailLabel: 'Email',
+      passwordLabel: 'Password',
+      submit: 'Log in',
+      forgot: 'Forgot your password?',
+      signUp: 'Create an account',
+      verifiedBanner: 'Email confirmed. You can log in now.',
+      registeredBanner: 'Account created. Check your inbox to confirm the email.',
+      resetBanner: 'Password changed. Log in with the new one.',
+    },
+
+    verify: {
+      heading: 'Confirm your email',
+      lead: 'Open the link from our email to confirm your address.',
+      withTokenLead: 'Your email is not confirmed yet. Use the button below to confirm it now.',
+      confirmCta: 'Confirm email',
+      tokenMissing:
+        'This page has no token. Confirmation happens through the link in the email we sent when you registered.',
+      backToLogin: 'Back to log in',
+    },
+
+    reset: {
+      requestHeading: 'Reset your password',
+      requestLead: 'We email a one-hour link that lets you set a new password.',
+      emailLabel: 'Email',
+      submit: 'Send reset link',
+      backToLogin: 'Back to log in',
+      confirmHeading: 'Choose a new password',
+      confirmLead: 'The link below works once. After a reset every session is logged out.',
+      newPasswordLabel: 'New password',
+      passwordHint: 'At least 10 characters.',
+      submitConfirm: 'Save new password',
+      sentTitle: 'Check your email',
+      sentBody: 'If an account exists for this address, the email is on its way.',
+    },
+
+    app: {
+      heading: 'Welcome to your dashboard',
+      lead: 'Projects, content plans and articles land here — this is the placeholder shell.',
+      emailLabel: 'Signed in as',
+      accountLabel: 'Account',
+      creditsLabel: 'Credits',
+      roleLabel: 'Role',
+      adminLabel: 'Admin area',
+      adminDenied: 'Your role does not open the admin area.',
+    },
+
+    admin: {
+      heading: 'Admin',
+      lead: 'Operator tools live here. Only the admin role gets past this door.',
+      forbiddenTitle: 'Forbidden',
+      forbiddenBody: 'You are logged in, but your role is not allowed to see this page.',
+      backToApp: 'Back to the app',
+    },
+
+    /**
+     * Подпись ошибки под кодом из `?error=`. Список замкнутый (APP_ERROR_CODES):
+     * в URL мы никогда не пишем человеческий текст, поэтому и показать умеем
+     * только то, что могли отправить.
+     */
+    errors: {
+      validation_error: 'Some details are missing or incorrect. Check the fields and try again.',
+      unauthorized: 'That email and password combination did not work.',
+      forbidden: 'Your role is not allowed to do that.',
+      not_found: 'We could not find what you were looking for.',
+      conflict: 'An account with this email already exists.',
+      rate_limited: 'Too many attempts. Try again in a minute.',
+      insufficient_credits: 'Not enough credits for another generation. Wait for the next period or change your plan.',
+      plan_limit_reached: 'This plan has run out of its limit. Change the plan to keep going.',
+      external_service_error: 'Our email provider did not answer. Try again shortly.',
+      internal_error: 'Something broke on our side. Try again shortly.',
+    } satisfies Record<AppErrorCode, string>,
+  },
+};
+
+/**
+ * Форма словаря. Выведена от английского текста, поэтому `ru.ts` обязан
+ * совпасть с ней ключ в ключ: и пропуск, и лишнее поле ломают сборку.
+ */
+export type Dictionary = typeof en;
