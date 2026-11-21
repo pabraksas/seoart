@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+/* Светлая тема: тёмный вариант экрана завозим отдельно, когда дойдём до него. */
+:root {
+  color-scheme: light;
+}
+
+body {
+  background-color: #ffffff;
+  color: #171717;
+}
