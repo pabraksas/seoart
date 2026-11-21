@@ -1,0 +1,90 @@
+# Инфраструктура и приложение для разработки. Всё — в контейнерах, на хост ничего не ставится.
+#   docker compose -f docker-compose.dev.yml up -d
+#   docker compose -f docker-compose.dev.yml exec web sh
+name: seobot
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/dev.Dockerfile
+  image: seobot-dev:local
+  working_dir: /app
+  env_file:
+    - .env
+  volumes:
+    # Исходники — с хоста (hot reload), зависимости и кэш сборки — в volume'ах,
+    # чтобы node_modules не появлялись на хостовой файловой системе.
+    - .:/app
+    - nm_root:/app/node_modules
+    - nm_web:/app/apps/web/node_modules
+    - nm_worker:/app/apps/worker/node_modules
+    - nm_shared:/app/packages/shared/node_modules
+    - nm_db:/app/packages/db/node_modules
+    - nm_agents:/app/packages/agents/node_modules
+    - pnpm_store:/pnpm-store
+    - next_cache:/app/apps/web/.next
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-seobot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-seobot_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-seobot}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_HOST_PORT:-1025}:1025"
+    environment:
+      MP_MAX_MESSAGES: "500"
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+
+  web:
+    <<: *app
+    command: sh -c "pnpm install && pnpm --filter @seobot/web dev"
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+
+volumes:
+  pgdata:
+  pnpm_store:
+  nm_root:
+  nm_web:
+  nm_worker:
+  nm_shared:
+  nm_db:
+  nm_agents:
+  next_cache:

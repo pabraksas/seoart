@@ -1,0 +1,19 @@
+# зависимости и артефакты сборки
+node_modules/
+.next/
+dist/
+build/
+coverage/
+.turbo/
+
+# окружение и секреты
+.env
+.env.local
+.env.*.local
+
+# логи и временные файлы
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+*.tsbuildinfo

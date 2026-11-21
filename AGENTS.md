@@ -1,0 +1,52 @@
+# AGENTS.md — правила работы в этом репозитории
+
+## Железное правило: ничего не ставить в систему
+
+Всё, что нужно проекту, живёт в Docker-контейнерах. Хост-машина остаётся чистой.
+
+- **Запрещено** ставить на хост пакеты через `apt`, `npm i -g`, `pip install`, `cargo install`,
+  `corepack`-подготовки и любые другие установщики.
+- **Запрещено** запускать `pnpm install` / `npm install` / `node` / `next` / `tsc` на хосте:
+  `node_modules` не должны появляться на хостовой файловой системе.
+- Все команды проекта выполняются внутри контейнеров:
+
+  ```bash
+  docker compose -f docker-compose.dev.yml run --rm web pnpm typecheck
+  docker compose -f docker-compose.dev.yml run --rm web pnpm test
+  docker compose -f docker-compose.dev.yml exec web sh          # интерактивная оболочка
+  ```
+
+- Инфраструктура (postgres, redis, mailpit) — только через `docker compose -f docker-compose.dev.yml`.
+- Исключение: `git` и `docker` на хосте уже есть, их используем как есть.
+- Если для задачи нужен новый инструмент — он добавляется в `docker/dev.Dockerfile`
+  или в `package.json` как зависимость, а не ставится на хост.
+
+## Где что лежит
+
+- `CONTEXT.md` — глоссарий предметной области. Новый термин сначала попадает туда, потом в код.
+- `docs/design/mvp-design.md` — дизайн MVP: схема БД, пайплайн, этапы M0–M5.
+- `docs/adr/` — принятые архитектурные решения. Менять решение = писать новый ADR.
+- `apps/web` — Next.js: сайт, приложение, REST API.
+- `apps/worker` — BullMQ-воркер и планировщик.
+- `packages/db` — схема Drizzle, миграции, клиент.
+- `packages/agents` — шаги пайплайна и провайдеры (LLM, SERP, storage, mail).
+- `packages/shared` — типы, zod-схемы, константы, ошибки.
+
+## Соглашения по коду
+
+- TypeScript strict, без `any` на публичных границах; входы валидируются zod.
+- Ранние выходы вместо вложенных условий.
+- Типизированные ошибки (`AppError` с кодом) вместо строк.
+- `web` и `worker` не содержат доменной логики — только оркестрация; правила живут в `packages/*`.
+- Миграции только через drizzle-kit, руками схему в БД не правим.
+- Имена сущностей — как в `CONTEXT.md`.
+
+## Проверки перед отчётом о готовности
+
+```bash
+docker compose -f docker-compose.dev.yml run --rm web pnpm typecheck
+docker compose -f docker-compose.dev.yml run --rm web pnpm lint
+docker compose -f docker-compose.dev.yml run --rm web pnpm test
+```
+
+Все три должны быть зелёными. «Работает у меня» без вывода команды не считается.

@@ -1,0 +1,24 @@
+{
+  "name": "seobot",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.23"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "7.0.2"
+  },
+  "scripts": {
+    "up": "docker compose -f docker-compose.dev.yml up -d",
+    "dev": "docker compose -f docker-compose.dev.yml up",
+    "down": "docker compose -f docker-compose.dev.yml down",
+    "logs": "docker compose -f docker-compose.dev.yml logs -f --tail=100",
+    "ps": "docker compose -f docker-compose.dev.yml ps",
+    "sh": "docker compose -f docker-compose.dev.yml exec web sh",
+    "setup": "docker compose -f docker-compose.dev.yml run --rm web pnpm install",
+    "typecheck": "docker compose -f docker-compose.dev.yml run --rm web pnpm -r typecheck",
+    "lint": "docker compose -f docker-compose.dev.yml run --rm web pnpm -r lint",
+    "test": "docker compose -f docker-compose.dev.yml run --rm web pnpm -r test"
+  }
+}
