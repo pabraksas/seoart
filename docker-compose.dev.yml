@@ -21,6 +21,7 @@ x-app: &app
     - nm_shared:/app/packages/shared/node_modules
     - nm_db:/app/packages/db/node_modules
     - nm_agents:/app/packages/agents/node_modules
+    - nm_auth:/app/packages/auth/node_modules
     - pnpm_store:/pnpm-store
     - next_cache:/app/apps/web/.next
   depends_on:
@@ -87,4 +88,5 @@ volumes:
   nm_shared:
   nm_db:
   nm_agents:
+  nm_auth:
   next_cache:

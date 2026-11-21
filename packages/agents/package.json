@@ -8,5 +8,12 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@seobot/shared": "workspace:*",
+    "nodemailer": "10.6.1"
+  },
+  "devDependencies": {
+    "@types/nodemailer": "8.0.2"
   }
 }

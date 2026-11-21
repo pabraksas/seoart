@@ -1,0 +1,23 @@
+{
+  "name": "@seobot/auth",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@seobot/agents": "workspace:*",
+    "@seobot/db": "workspace:*",
+    "@seobot/shared": "workspace:*",
+    "bcryptjs": "3.0.3",
+    "drizzle-orm": "0.45.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "tsx": "4.20.6"
+  }
+}
