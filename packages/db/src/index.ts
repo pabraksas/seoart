@@ -1,1 +1,2 @@
-export const PACKAGE_NAME = '@seobot/db';
+export * from './schema';
+export * from './client';
