@@ -76,6 +76,12 @@ importers:
 
   apps/worker:
     dependencies:
+      '@seobot/agents':
+        specifier: workspace:*
+        version: link:../../packages/agents
+      '@seobot/db':
+        specifier: workspace:*
+        version: link:../../packages/db
       '@seobot/shared':
         specifier: workspace:*
         version: link:../../packages/shared

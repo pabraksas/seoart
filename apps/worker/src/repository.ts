@@ -1,0 +1,624 @@
+/**
+ * Доступ к базе для воркера.
+ *
+ * Здесь живёт весь SQL генерации и планировщика; оркестрация (`generate.ts`,
+ * `scheduler.ts`) работает с интерфейсами и в тестах подменяет их заглушкой —
+ * иначе «проверить, что кредит вернулся» означало бы поднимать Postgres.
+ *
+ * Почему `db.$client`, а не drizzle-билдеры: `drizzle-orm` не является
+ * зависимостью `@seobot/web` и `@seobot/worker` напрямую (он внутри
+ * `@seobot/db`), поэтому SQL пишется tagged template-ом postgres.js — как в
+ * `apps/web/src/app/api/v1/articles/route.ts`.
+ *
+ * Про `updated_at`: drizzle подставляет его сам только в своих builder-запросах,
+ * поэтому в сыром SQL каждый `UPDATE` пишет `updated_at = NOW()` явно.
+ */
+
+import type { Db } from '@seobot/db';
+import type { LlmUsage } from '@seobot/agents';
+
+/** Статья, загруженная под генерацию: всё, что нужно контексту пайплайна. */
+export interface ArticleForGeneration {
+  readonly articleId: string;
+  readonly projectId: string;
+  readonly accountId: string;
+  readonly slug: string;
+  readonly title: string;
+  /** Строка enum `article_status`: проверяется `parseArticleStatus`. */
+  readonly status: string;
+  /** Строка enum `project_mode`. */
+  readonly mode: string;
+  readonly projectName: string;
+  readonly siteUrl: string;
+  readonly language: string;
+  readonly ideaId: string | null;
+  readonly ideaTitle: string | null;
+  readonly angle: string | null;
+  readonly keyword: string | null;
+}
+
+/** Проект с наступившим слотом. */
+export interface DueProject {
+  readonly id: string;
+  readonly accountId: string;
+  readonly name: string;
+  readonly mode: string;
+  readonly postsPerWeek: number;
+  readonly preferredWeekday: number | null;
+  readonly preferredHour: number | null;
+  readonly timezone: string;
+  readonly nextRunAt: Date | null;
+}
+
+/** Идея, взятая планировщиком в работу. */
+export interface PlannedIdea {
+  readonly id: string;
+  readonly title: string;
+  readonly angle: string | null;
+  readonly keywordId: string | null;
+  readonly keyword: string | null;
+  readonly priority: number;
+  readonly notBefore: Date | null;
+}
+
+/** Строка журнала обращений к модели (`llm_calls`). */
+export interface LlmCallInsert {
+  readonly accountId: string;
+  readonly projectId: string;
+  readonly articleId: string;
+  readonly step: string;
+  readonly model: string;
+  readonly usage: LlmUsage;
+}
+
+/** Содержимое новой версии статьи (`article_versions`). */
+export interface VersionInsert {
+  readonly articleId: string;
+  readonly markdown: string;
+  readonly html: string;
+  readonly outline: unknown;
+  readonly metaTitle: string;
+  readonly metaDescription: string;
+  readonly metaKeywords: string;
+  readonly readingTime: number;
+}
+
+/** Итог постановки статьи планировщиком. */
+export type ScheduleResult =
+  | { readonly ok: true; readonly articleId: string }
+  | {
+      readonly ok: false;
+      /** `insufficient_credits` — нечем платить; `stale_slot` — слот уже сдвинут; `duplicate` — статья уже есть. */
+      readonly reason: 'insufficient_credits' | 'stale_slot' | 'duplicate';
+    };
+
+/** Вход планировщика на создание статьи. */
+export interface ScheduleArticleInput {
+  readonly projectId: string;
+  readonly accountId: string;
+  readonly ideaId: string;
+  readonly slug: string;
+  readonly title: string;
+  /** Новый `projects.next_run_at` — следующий слот после наступившего. */
+  readonly nextRunAt: Date;
+  /** Момент тика: по нему сверяется актуальность слота. */
+  readonly at: Date;
+  /**
+   * Постановка задачи в очередь. Вызывается внутри транзакции: не встанет
+   * задача без списанного кредита и не спишется кредит без задачи
+   * (инвариант раздела 7 дизайна).
+   */
+  readonly afterInsert: (articleId: string) => Promise<void>;
+}
+
+/** Всё, что читает и пишет обработчик генерации. */
+export interface GenerationRepository {
+  loadArticle(articleId: string): Promise<ArticleForGeneration | null>;
+  loadRelatedArticles(
+    projectId: string,
+    excludeArticleId: string,
+    limit: number,
+  ): Promise<Array<{ slug: string; title: string }>>;
+  markGenerating(articleId: string): Promise<void>;
+  startStepRun(input: {
+    articleId: string;
+    step: string;
+    attempt: number;
+    startedAt: Date;
+  }): Promise<void>;
+  finishStepRun(input: {
+    articleId: string;
+    step: string;
+    attempt: number;
+    status: 'succeeded' | 'failed';
+    error: string | null;
+    finishedAt: Date;
+  }): Promise<void>;
+  insertLlmCalls(rows: readonly LlmCallInsert[]): Promise<void>;
+  /** Максимальный номер версии + 1 (первая версия — 1). */
+  nextVersionNumber(articleId: string): Promise<number>;
+  insertVersion(input: VersionInsert): Promise<{ id: string; version: number }>;
+  /** Итог генерации: версия становится текущей, статус — `review`/`published`. */
+  finalizeArticle(input: {
+    articleId: string;
+    versionId: string;
+    /** Строка enum `article_status`: `review` или `published`. */
+    status: string;
+    coverPath: string | null;
+    publishedAt: Date | null;
+  }): Promise<void>;
+  markFailed(articleId: string, error: string): Promise<void>;
+  /**
+   * Вернуть кредит за проваленную генерацию.
+   * `false` — возвращать нечего: по этой статье нет не возвращенного списания
+   * (значит, её уже вернули на прошлой попытке или списания не было вовсе).
+   */
+  refundCredit(input: { articleId: string; accountId: string }): Promise<boolean>;
+}
+
+/** Всё, что нужно планировщику за один тик. */
+export interface SchedulerRepository {
+  dueProjects(at: Date, limit: number): Promise<DueProject[]>;
+  nextPlannedIdea(projectId: string, at: Date): Promise<PlannedIdea | null>;
+  /** Занятые slug'и проекта: точное совпадение и `base-2`, `base-3`, … */
+  takenSlugs(projectId: string, base: string): Promise<string[]>;
+  /** Сдвинуть `next_run_at`, ничего больше не меняя (пропуск тика). */
+  shiftNextRun(projectId: string, nextRunAt: Date): Promise<void>;
+  /** Кредит + статья + идея + следующий слот + задача — одной транзакцией. */
+  scheduleArticle(input: ScheduleArticleInput): Promise<ScheduleResult>;
+}
+
+/** Целое из строки/числа: postgres.js отдаёт `int4` числом, `count()` — строкой. */
+function toInt(value: unknown, fallback = 0): number {
+  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function toText(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return String(value);
+}
+
+function toDate(value: unknown): Date | null {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+  if (typeof value === 'string') {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+/**
+ * Параметр-timestamptz для postgres.js.
+ *
+ * Проверено на этой версии клиента (4.1.1): `Date` в параметре tagged template
+ * даёт `ERR_INVALID_ARG_TYPE` («The "string" argument must be of type string…»),
+ * а ISO-строка работает и в сравнении (`next_run_at <= $1`), и в присваивании
+ * (`SET next_run_at = $1`). Наружу timestamptz приходит так же строкой — её
+ * читает `toDate`.
+ */
+function toIso(value: Date): string {
+  if (Number.isNaN(value.getTime())) {
+    throw new Error('Запрос в базу с некорректной датой: ' + String(value));
+  }
+  return value.toISOString();
+}
+
+/**
+ * Реализация обоих интерфейсов поверх `db.$client` (postgres.js).
+ *
+ * Одна фабрика на два интерфейса намеренно: запросы планировщика и генерации
+ * работают с одними и теми же таблицами, и держать два подключения
+ * («один на процесс» по правилам `@seobot/db») было бы правдой лишь наполовину.
+ */
+export function createRepository(db: Db): GenerationRepository & SchedulerRepository {
+  const sql = db.$client;
+
+  async function loadArticle(articleId: string): Promise<ArticleForGeneration | null> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT
+        a.id AS article_id,
+        a.project_id,
+        p.account_id,
+        a.slug,
+        a.title,
+        a.status::text AS status,
+        p.mode::text AS mode,
+        p.name AS project_name,
+        p.url AS site_url,
+        p.language,
+        a.idea_id,
+        i.title AS idea_title,
+        i.angle,
+        k.phrase AS keyword
+      FROM articles a
+      JOIN projects p ON p.id = a.project_id
+      LEFT JOIN ideas i ON i.id = a.idea_id
+      LEFT JOIN keywords k ON k.id = i.keyword_id
+      WHERE a.id = ${articleId}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    return {
+      articleId: String(row['article_id']),
+      projectId: String(row['project_id']),
+      accountId: String(row['account_id']),
+      slug: String(row['slug']),
+      title: String(row['title']),
+      status: String(row['status']),
+      mode: String(row['mode']),
+      projectName: String(row['project_name']),
+      siteUrl: String(row['site_url']),
+      language: String(row['language']),
+      ideaId: toText(row['idea_id']),
+      ideaTitle: toText(row['idea_title']),
+      angle: toText(row['angle']),
+      keyword: toText(row['keyword']),
+    };
+  }
+
+  async function loadRelatedArticles(
+    projectId: string,
+    excludeArticleId: string,
+    limit: number,
+  ): Promise<Array<{ slug: string; title: string }>> {
+    const safeLimit = Math.max(0, Math.trunc(limit));
+    if (safeLimit === 0) {
+      return [];
+    }
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT slug, title
+      FROM articles
+      WHERE project_id = ${projectId}
+        AND id <> ${excludeArticleId}
+        AND status IN ('ready', 'published')
+      ORDER BY published_at DESC NULLS LAST, created_at DESC
+      LIMIT ${safeLimit}
+    `;
+    return rows.map((row) => ({ slug: String(row['slug']), title: String(row['title']) }));
+  }
+
+  async function markGenerating(articleId: string): Promise<void> {
+    await sql`
+      UPDATE articles
+      SET status = 'generating', error = NULL, updated_at = NOW()
+      WHERE id = ${articleId}
+    `;
+  }
+
+  async function startStepRun(input: {
+    articleId: string;
+    step: string;
+    attempt: number;
+    startedAt: Date;
+  }): Promise<void> {
+    // UPSERT: перезапуск шага в рамках попытки не должен ругаться на уникальный
+    // индекс `(article_id, step, attempt)` — журнал перезаписывается.
+    await sql`
+      INSERT INTO step_runs (article_id, step, attempt, status, started_at, updated_at)
+      VALUES (${input.articleId}, ${input.step}, ${input.attempt}, 'running', ${input.startedAt.toISOString()}, NOW())
+      ON CONFLICT (article_id, step, attempt) DO UPDATE SET
+        status = 'running',
+        started_at = EXCLUDED.started_at,
+        finished_at = NULL,
+        error = NULL,
+        updated_at = NOW()
+    `;
+  }
+
+  async function finishStepRun(input: {
+    articleId: string;
+    step: string;
+    attempt: number;
+    status: 'succeeded' | 'failed';
+    error: string | null;
+    finishedAt: Date;
+  }): Promise<void> {
+    await sql`
+      UPDATE step_runs
+      SET status = ${input.status},
+          finished_at = ${input.finishedAt.toISOString()},
+          error = ${input.error},
+          updated_at = NOW()
+      WHERE article_id = ${input.articleId}
+        AND step = ${input.step}
+        AND attempt = ${input.attempt}
+    `;
+  }
+
+  async function insertLlmCalls(rows: readonly LlmCallInsert[]): Promise<void> {
+    for (const row of rows) {
+      await sql`
+        INSERT INTO llm_calls
+          (account_id, project_id, article_id, step, model, prompt_tokens, completion_tokens, cost_usd)
+        VALUES
+          (${row.accountId}, ${row.projectId}, ${row.articleId}, ${row.step}, ${row.model},
+           ${row.usage.promptTokens}, ${row.usage.completionTokens}, ${row.usage.costUsd})
+      `;
+    }
+  }
+
+  async function nextVersionNumber(articleId: string): Promise<number> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+      FROM article_versions
+      WHERE article_id = ${articleId}
+    `;
+    return toInt(rows[0]?.['next_version'], 1);
+  }
+
+  async function insertVersion(
+    input: VersionInsert,
+  ): Promise<{ id: string; version: number }> {
+    const version = await nextVersionNumber(input.articleId);
+    const outlineJson = input.outline === undefined ? null : JSON.stringify(input.outline);
+    const rows: Array<Record<string, unknown>> = await sql`
+      INSERT INTO article_versions
+        (article_id, version, markdown, html, outline, meta_title, meta_description, meta_keywords, reading_time)
+      VALUES
+        (${input.articleId}, ${version}, ${input.markdown}, ${input.html}, ${outlineJson}::jsonb,
+         ${input.metaTitle}, ${input.metaDescription}, ${input.metaKeywords}, ${input.readingTime})
+      RETURNING id, version
+    `;
+    const row = rows[0];
+    if (row === undefined) {
+      throw new Error(`Не удалось создать версию статьи ${input.articleId}`);
+    }
+    return { id: String(row['id']), version: toInt(row['version'], version) };
+  }
+
+  async function finalizeArticle(input: {
+    articleId: string;
+    versionId: string;
+    status: string;
+    coverPath: string | null;
+    publishedAt: Date | null;
+  }): Promise<void> {
+    await sql`
+      UPDATE articles
+      SET current_version_id = ${input.versionId},
+          status = ${input.status},
+          cover_path = ${input.coverPath},
+          published_at = ${input.publishedAt === null ? null : toIso(input.publishedAt)},
+          error = NULL,
+          updated_at = NOW()
+      WHERE id = ${input.articleId}
+    `;
+  }
+
+  async function markFailed(articleId: string, error: string): Promise<void> {
+    await sql`
+      UPDATE articles
+      SET status = 'failed', error = ${error}, updated_at = NOW()
+      WHERE id = ${articleId}
+    `;
+  }
+
+  async function refundCredit(input: {
+    articleId: string;
+    accountId: string;
+  }): Promise<boolean> {
+    return sql.begin(async (tx) => {
+      // Сколько кредитов списано и не возвращено: списание даёт -1 (→ +1),
+      // возврат +1 (→ -1). Ноль — возвращать нечего, повторный возврат
+      // удвоил бы баланс.
+      const ledger: Array<Record<string, unknown>> = await tx`
+        SELECT COALESCE(SUM(-delta), 0) AS net
+        FROM credit_transactions
+        WHERE article_id = ${input.articleId}
+          AND reason IN ('spend', 'refund')
+      `;
+      if (toInt(ledger[0]?.['net']) <= 0) {
+        return false;
+      }
+
+      // Блокировка счёта: два параллельных возврата не должны прочитать
+      // один и тот же баланс до записи.
+      await tx`SELECT id FROM accounts WHERE id = ${input.accountId} FOR UPDATE`;
+      await tx`
+        INSERT INTO credit_transactions (account_id, delta, reason, article_id)
+        VALUES (${input.accountId}, 1, 'refund', ${input.articleId})
+      `;
+      await tx`
+        UPDATE accounts
+        SET credits = credits + 1, updated_at = NOW()
+        WHERE id = ${input.accountId}
+      `;
+      return true;
+    });
+  }
+
+  async function dueProjects(at: Date, limit: number): Promise<DueProject[]> {
+    const safeLimit = Math.max(1, Math.trunc(limit));
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT
+        id,
+        account_id,
+        name,
+        mode::text AS mode,
+        posts_per_week,
+        preferred_weekday,
+        preferred_hour,
+        timezone,
+        next_run_at
+      FROM projects
+      WHERE next_run_at IS NOT NULL AND next_run_at <= ${toIso(at)}
+      ORDER BY next_run_at ASC
+      LIMIT ${safeLimit}
+    `;
+    return rows.map((row) => ({
+      id: String(row['id']),
+      accountId: String(row['account_id']),
+      name: String(row['name']),
+      mode: String(row['mode']),
+      postsPerWeek: toInt(row['posts_per_week'], 1),
+      preferredWeekday:
+        row['preferred_weekday'] === null || row['preferred_weekday'] === undefined
+          ? null
+          : toInt(row['preferred_weekday'], 0),
+      preferredHour:
+        row['preferred_hour'] === null || row['preferred_hour'] === undefined
+          ? null
+          : toInt(row['preferred_hour'], 0),
+      timezone: String(row['timezone'] ?? 'UTC'),
+      nextRunAt: toDate(row['next_run_at']),
+    }));
+  }
+
+  async function nextPlannedIdea(projectId: string, at: Date): Promise<PlannedIdea | null> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT
+        i.id,
+        i.title,
+        i.angle,
+        i.keyword_id,
+        i.priority,
+        i.not_before,
+        k.phrase AS keyword
+      FROM ideas i
+      LEFT JOIN keywords k ON k.id = i.keyword_id
+      WHERE i.project_id = ${projectId}
+        AND i.status = 'planned'
+        AND (i.not_before IS NULL OR i.not_before <= ${toIso(at)})
+      ORDER BY i.priority DESC, i.not_before NULLS LAST, i.created_at ASC
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    return {
+      id: String(row['id']),
+      title: String(row['title']),
+      angle: toText(row['angle']),
+      keywordId: toText(row['keyword_id']),
+      keyword: toText(row['keyword']),
+      priority: toInt(row['priority'], 0),
+      notBefore: toDate(row['not_before']),
+    };
+  }
+
+  async function takenSlugs(projectId: string, base: string): Promise<string[]> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT slug
+      FROM articles
+      WHERE project_id = ${projectId} AND (slug = ${base} OR slug LIKE ${`${base}-%`})
+      LIMIT 200
+    `;
+    return rows.map((row) => String(row['slug']));
+  }
+
+  async function shiftNextRun(projectId: string, nextRunAt: Date): Promise<void> {
+    await sql`
+      UPDATE projects
+      SET next_run_at = ${toIso(nextRunAt)}, updated_at = NOW()
+      WHERE id = ${projectId}
+    `;
+  }
+
+  async function scheduleArticle(input: ScheduleArticleInput): Promise<ScheduleResult> {
+    return sql.begin(async (tx) => {
+      // Проект блокируем первым и сразу проверяем слот: если второй экземпляр
+      // планировщика уже успел его сдвинуть, здесь получаем `stale_slot`,
+      // а не вторую статью на тот же слот.
+      const projects: Array<Record<string, unknown>> = await tx`
+        SELECT id, account_id, next_run_at
+        FROM projects
+        WHERE id = ${input.projectId}
+        FOR UPDATE
+      `;
+      const project = projects[0];
+      if (project === undefined) {
+        return { ok: false, reason: 'stale_slot' };
+      }
+      const slot = toDate(project['next_run_at']);
+      if (slot !== null && slot.getTime() > input.at.getTime()) {
+        return { ok: false, reason: 'stale_slot' };
+      }
+
+      const ideas: Array<Record<string, unknown>> = await tx`
+        SELECT id
+        FROM ideas
+        WHERE id = ${input.ideaId} AND project_id = ${input.projectId} AND status = 'planned'
+        FOR UPDATE
+      `;
+      if (ideas.length === 0) {
+        return { ok: false, reason: 'duplicate' };
+      }
+
+      const accounts: Array<Record<string, unknown>> = await tx`
+        SELECT credits
+        FROM accounts
+        WHERE id = ${input.accountId}
+        FOR UPDATE
+      `;
+      const credits = toInt(accounts[0]?.['credits'], 0);
+      if (credits < 1) {
+        return { ok: false, reason: 'insufficient_credits' };
+      }
+
+      const inserted: Array<Record<string, unknown>> = await tx`
+        INSERT INTO articles (project_id, idea_id, slug, title, status)
+        VALUES (${input.projectId}, ${input.ideaId}, ${input.slug}, ${input.title}, 'generating')
+        ON CONFLICT DO NOTHING
+        RETURNING id
+      `;
+      const articleId = inserted[0]?.['id'];
+      if (articleId === undefined) {
+        return { ok: false, reason: 'duplicate' };
+      }
+      const id = String(articleId);
+
+      await tx`
+        INSERT INTO credit_transactions (account_id, delta, reason, article_id)
+        VALUES (${input.accountId}, -1, 'spend', ${id})
+      `;
+      await tx`
+        UPDATE accounts
+        SET credits = credits - 1, updated_at = NOW()
+        WHERE id = ${input.accountId}
+      `;
+      await tx`
+        UPDATE ideas
+        SET status = 'used', updated_at = NOW()
+        WHERE id = ${input.ideaId}
+      `;
+      await tx`
+        UPDATE projects
+        SET next_run_at = ${toIso(input.nextRunAt)}, updated_at = NOW()
+        WHERE id = ${input.projectId}
+      `;
+
+      // Внутри транзакции (см. комментарий к `ScheduleArticleInput`):
+      // исключение от очереди откатывает и статью, и списание.
+      await input.afterInsert(id);
+      return { ok: true, articleId: id };
+    });
+  }
+
+  return {
+    loadArticle,
+    loadRelatedArticles,
+    markGenerating,
+    startStepRun,
+    finishStepRun,
+    insertLlmCalls,
+    nextVersionNumber,
+    insertVersion,
+    finalizeArticle,
+    markFailed,
+    refundCredit,
+    dueProjects,
+    nextPlannedIdea,
+    takenSlugs,
+    shiftNextRun,
+    scheduleArticle,
+  };
+}

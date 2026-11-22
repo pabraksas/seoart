@@ -7,11 +7,14 @@
     "dev": "tsx watch src/index.ts",
     "scheduler": "tsx src/scheduler.ts",
     "enqueue:ping": "tsx scripts/enqueue-ping.ts",
+    "enqueue:generate": "tsx src/enqueue-generate.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run"
   },
   "dependencies": {
+    "@seobot/agents": "workspace:*",
+    "@seobot/db": "workspace:*",
     "@seobot/shared": "workspace:*",
     "bullmq": "6.7.8",
     "ioredis": "6.0.0"

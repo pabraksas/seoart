@@ -2,13 +2,15 @@
  * Точка входа воркера: Redis → очередь BullMQ → выполнение задачи.
  *
  * Запускается как сервис `worker` (pnpm --filter @seobot/worker dev).
- * Пока обрабатывается единственная очередь ping — она доказывает, что связка
- * работает; шаги пайплайна (crawl/research/…) подключатся тем же способом:
- * ещё одна фабрика в src/queues.ts и ещё один Worker здесь.
+ * Очереди две: `seobot:ping` (диагностика связки Redis → воркер) и
+ * `seobot:article.generate` (генерация статьи: `runPipeline`, версии, журналы,
+ * кредиты). Обе вешаются на одни и те же обработчики сигналов и закрываются
+ * одним `stop()`.
  *
  * Остановка по SIGTERM/SIGINT корректная: `worker.close()` дожидается текущей
  * задачи, снимает lock и закрывает соединения — задача не остаётся «висеть» в
- * active и не всплывает потом stalled-ошибкой.
+ * active и не всплывает потом stalled-ошибкой. У генерации это особенно важно:
+ * прогон идёт минуты, и обрывать его посреди записи версии нельзя.
  *
  * Важно про `docker compose stop worker`: команда сервиса обёрнута в `sh -c`
  * (docker-compose.dev.yml, править его нельзя), а `sh` сигнал детям не
@@ -17,25 +19,56 @@
  * «получен SIGTERM → остановлен», копия процесса после этого не остаётся.
  */
 
-import { createPingQueue, createPingWorker, QUEUE_NAMES } from './queues';
+import type { Worker } from 'bullmq';
+import {
+  createArticleGenerateQueue,
+  createArticleGenerateWorker,
+  createPingQueue,
+  createPingWorker,
+  QUEUE_NAMES,
+} from './queues';
+import { createRuntime } from './ports';
 
-const queue = createPingQueue();
-const worker = createPingWorker();
+const runtime = createRuntime();
 
-worker.on('ready', () => {
-  console.log(`worker: готов, слушаю очередь ${QUEUE_NAMES.ping} (pid ${process.pid})`);
-});
+const pingQueue = createPingQueue();
+const pingWorker = createPingWorker();
+const generateQueue = createArticleGenerateQueue();
+const generateWorker = createArticleGenerateWorker(runtime.generatePorts);
 
-worker.on('failed', (job, error) => {
-  const id = job?.id ?? '?';
-  const name = job?.name ?? '?';
-  const attempt = job === undefined ? '?' : `${job.attemptsMade}/${job.opts.attempts ?? '?'}`;
-  console.error(`worker: задача ${name}#${id} (попытка ${attempt}) не выполнена: ${error.message}`);
-});
+interface WorkerLog {
+  readonly label: string;
+  readonly name: string;
+}
 
-worker.on('error', (error) => {
-  console.error(`worker: ошибка подключения: ${error.message}`);
-});
+function attachWorkerLogging<Data extends object, Result>(
+  worker: Worker<Data, Result>,
+  label: string,
+  name: string,
+): void {
+  worker.on('ready', () => {
+    console.log(`${label}: готов, слушаю очередь ${name} (pid ${process.pid})`);
+  });
+
+  worker.on('failed', (job, error) => {
+    const id = job?.id ?? '?';
+    const jobName = job?.name ?? '?';
+    const attempt = job === undefined ? '?' : `${job.attemptsMade}/${job.opts.attempts ?? '?'}`;
+    console.error(
+      `${label}: задача ${jobName}#${id} (попытка ${attempt}) не выполнена: ${error.message}`,
+    );
+  });
+
+  worker.on('error', (error) => {
+    console.error(`${label}: ошибка подключения: ${error.message}`);
+  });
+}
+
+const pingLog: WorkerLog = { label: 'worker', name: QUEUE_NAMES.ping };
+const generateLog: WorkerLog = { label: 'generate', name: QUEUE_NAMES.articleGenerate };
+
+attachWorkerLogging(pingWorker, pingLog.label, pingLog.name);
+attachWorkerLogging(generateWorker, generateLog.label, generateLog.name);
 
 let stopping = false;
 
@@ -46,8 +79,11 @@ async function stop(signal: string): Promise<void> {
   stopping = true;
   console.log(`worker: получен ${signal}, завершаю текущие задачи`);
   try {
-    await worker.close();
-    await queue.close();
+    // Сначала воркеры (они дожидаются задач и снимают locks), потом очереди.
+    await pingWorker.close();
+    await generateWorker.close();
+    await pingQueue.close();
+    await generateQueue.close();
     console.log('worker: остановлен');
   } catch (error: unknown) {
     console.error(`worker: ошибка при остановке: ${(error as Error).message}`);

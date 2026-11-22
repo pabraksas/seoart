@@ -10,8 +10,9 @@
  * `Queue<PingJobData, PingJobResult>` / `Worker<PingJobData, PingJobResult>`.
  */
 
-import { Worker, Queue, type Processor } from 'bullmq';
+import { Worker, Queue, type Processor, type JobsOptions } from 'bullmq';
 import { getRedisConnection } from './connection';
+import { processArticleGenerate, type ArticleGeneratePorts } from './generate';
 
 /**
  * Имена очередей. Префикс `seobot:` обязателен: Redis на машине общий
@@ -20,7 +21,7 @@ import { getRedisConnection } from './connection';
  */
 export const QUEUE_NAMES = {
   ping: 'seobot:ping',
-  // M5: очередь генерации — articleGenerate: 'seobot:article.generate',
+  articleGenerate: 'seobot:article.generate',
 } as const;
 
 /** Префикс ключей, если в имени очереди вдруг не оказалось `:`. */
@@ -157,4 +158,190 @@ export function createPingWorker(): Worker<PingJobData, PingJobResult> {
     concurrency: 1,
     settings: { backoffStrategy: retryDelayMs },
   });
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 Генерация                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Имя задачи генерации внутри очереди. */
+export const ARTICLE_JOB_NAME = 'generate';
+
+/**
+ * Данные задачи генерации: только идентификаторы.
+ *
+ * `attempts` — сколько попыток всего отвести этой статье: планировщик ставит
+ * стандартные `JOB_ATTEMPTS`, а повторный запуск вручную может попросить одну,
+ * чтобы не ждать пауз. Полезная нагрузка (текст статьи, промпты) в очереди не
+ * ездит: она в базе, воркер читает сам.
+ */
+export interface ArticleGenerateJobData {
+  readonly articleId: string;
+  readonly projectId: string;
+  readonly attempts?: number;
+}
+
+/** Результат задачи — то же, что вернул обработчик (см. `ArticleGenerateOutcome`). */
+export type ArticleGenerateJobResult = Awaited<ReturnType<typeof processArticleGenerate>>;
+
+/**
+ * Детерминированный id задачи.
+ *
+ * BullMQ считает jobId уникальным: повторная `add` с тем же id — это та же
+ * задача, а не вторая. Значит «нажать генерировать дважды» не создаёт вторую
+ * генерацию и второе списание кредита.
+ */
+export function articleJobId(articleId: string): string {
+  return `${ARTICLE_JOB_NAME}-${articleId}`;
+}
+
+/**
+ * Очередь генерации статей. Ставится тем, у кого наступил слот: планировщиком
+ * (`src/scheduler.ts`) или скриптом `scripts/enqueue-generate.ts`.
+ */
+export function createArticleGenerateQueue(): Queue<
+  ArticleGenerateJobData,
+  ArticleGenerateJobResult
+> {
+  const ref = queueRef(QUEUE_NAMES.articleGenerate);
+  return new Queue<ArticleGenerateJobData, ArticleGenerateJobResult>(ref.name, {
+    connection: getRedisConnection(),
+    prefix: ref.prefix,
+    defaultJobOptions: {
+      attempts: JOB_ATTEMPTS,
+      backoff: { type: RETRY_BACKOFF_TYPE, delay: retryDelayMs(1) },
+      removeOnComplete: true,
+      // Упавшую задачу оставляем: по ней разбираемся, на каком шаге встала статья.
+      removeOnFail: false,
+    },
+  });
+}
+
+/**
+ * Состояния, в которых задача уже в работе: повторная постановка не нужна —
+ * это ровно та защита от дублей, ради которой `jobId` детерминирован.
+ */
+const IN_FLIGHT_STATES: ReadonlySet<string> = new Set([
+  'waiting',
+  'waiting-children',
+  'delayed',
+  'active',
+  'prioritized',
+  'paused',
+  'blocked',
+]);
+
+/** Что получилось после попытки поставить задачу. */
+export interface EnqueueArticleResult {
+  readonly jobId: string;
+  readonly outcome: 'queued' | 'already-queued';
+}
+
+/** Состояние задачи по id; «задачи нет» — `unknown` (BullMQ бросает на отсутствующей). */
+async function jobStateOf(
+  queue: Queue<ArticleGenerateJobData, ArticleGenerateJobResult>,
+  jobId: string,
+): Promise<string> {
+  try {
+    return await queue.getJobState(jobId);
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Поставить задачу генерации.
+ *
+ * `jobId` детерминирован из `articleId`, поэтому:
+ * - если задача уже в очереди (`waiting`/`delayed`/`active`…) — возвращаем её id,
+ *   ничего не дублируя;
+ * - если она уже завершилась (`failed`, а `completed` в нашей очереди удаляется) —
+ *   удаляем её и ставим новую. Без удаления `add` вернул бы старую запись и
+ *   статья «отказалась» перегенерироваться: BullMQ считает jobId занятым.
+ *
+ * Пауза `delayMs` нужна планировщику, чтобы не толкать генерацию ровно в момент
+ * тика; без него задача уходит в работу сразу.
+ */
+export async function enqueueArticleGenerate(
+  queue: Queue<ArticleGenerateJobData, ArticleGenerateJobResult>,
+  data: ArticleGenerateJobData,
+  options: { readonly delayMs?: number } = {},
+): Promise<EnqueueArticleResult> {
+  const jobId = articleJobId(data.articleId);
+  const state = await jobStateOf(queue, jobId);
+  if (IN_FLIGHT_STATES.has(state)) {
+    return { jobId, outcome: 'already-queued' };
+  }
+  if (state === 'failed' || state === 'completed') {
+    await (await queue.getJob(jobId))?.remove();
+  }
+
+  const jobOptions: JobsOptions = {
+    jobId,
+    ...(data.attempts === undefined ? {} : { attempts: data.attempts }),
+    ...(options.delayMs === undefined || options.delayMs <= 0
+      ? {}
+      : { delay: Math.trunc(options.delayMs) }),
+  };
+  const job = await queue.add(ARTICLE_JOB_NAME, data, jobOptions);
+  return { jobId: job.id ?? jobId, outcome: 'queued' };
+}
+
+/**
+ * Обработчик очереди генерации: разбирает попытку из задачи и отдаёт управление
+ * `processArticleGenerate`.
+ *
+ * Возврат — только когда делать больше нечего (успех или осознанный пропуск).
+ * «Повторить» и «провал после исчерпания попыток» бросают исключение: иначе
+ * BullMQ посчитал бы задачу выполненной, и в `failed` не осталось бы ни одной
+ * упавшей статьи.
+ */
+export function createArticleGenerateProcessor(
+  ports: ArticleGeneratePorts,
+): Processor<ArticleGenerateJobData, ArticleGenerateJobResult> {
+  return async (job) => {
+    const maxAttempts = job.opts.attempts ?? job.data.attempts ?? JOB_ATTEMPTS;
+    const outcome = await processArticleGenerate(
+      {
+        articleId: job.data.articleId,
+        projectId: job.data.projectId,
+        attempt: job.attemptsMade + 1,
+        maxAttempts,
+      },
+      ports,
+    );
+
+    if (outcome.status === 'retrying') {
+      throw new Error(
+        `генерация ${outcome.articleId}: попытка ${outcome.attempt}/${outcome.maxAttempts} — ${outcome.error}`,
+      );
+    }
+    if (outcome.status === 'failed') {
+      throw new Error(`генерация ${outcome.articleId}: провал — ${outcome.error}`);
+    }
+    return outcome;
+  };
+}
+
+/**
+ * Воркер очереди генерации.
+ *
+ * `concurrency: 1` осознанно: один прогон поднимает до восьми шагов и несколько
+ * обращений к модели, и параллельные статьи складываются в очередь к провайдеру
+ * и к одному аккаунту кредитов.
+ */
+export function createArticleGenerateWorker(
+  ports: ArticleGeneratePorts,
+): Worker<ArticleGenerateJobData, ArticleGenerateJobResult> {
+  const ref = queueRef(QUEUE_NAMES.articleGenerate);
+  return new Worker<ArticleGenerateJobData, ArticleGenerateJobResult>(
+    ref.name,
+    createArticleGenerateProcessor(ports),
+    {
+      connection: getRedisConnection(),
+      prefix: ref.prefix,
+      concurrency: 1,
+      settings: { backoffStrategy: retryDelayMs },
+    },
+  );
 }
