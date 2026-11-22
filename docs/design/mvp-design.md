@@ -47,7 +47,7 @@ SaaS-продукт: клиент вводит URL своего сайта — �
 
 ### Не в MVP (следующие итерации)
 
-News-генератор, programmatic SEO, YouTube→статья, backlinks, интерактивные мини-инструменты, push-адаптеры CMS (WordPress первым), команды и роли, мультиязычный интерфейс (каркас i18n ставим сразу), Google OAuth (если не понадобится в M0), пул прокси, платные SEO-API, вставки стоковых картинок.
+News-генератор, programmatic SEO, YouTube→статья, backlinks, интерактивные мини-инструменты, push-адаптеры CMS (WordPress первым), команды и роли, полная локализация контента (каркас i18n с локалями en/ru уже стоит, см. M0), Google OAuth (если не понадобится в M0), пул прокси, платные SEO-API, вставки стоковых картинок.
 
 ## 4. Архитектура
 
@@ -70,11 +70,11 @@ scheduler → queue article.generate → worker
 
 ## 5. Окружения и зависимости
 
-**Dev.** Зависимости — локально в папке проекта (`pnpm install`, `node_modules` рядом с кодом): так работают typecheck, тесты и быстрый hot reload. Docker поднимает только инфраструктуру: `postgres`, `redis`, `mailpit` — через `docker-compose.dev.yml`. Приложение и воркер запускаются на хосте (`pnpm dev`, `pnpm worker:dev`).
+**Dev.** Всё запускается в контейнерах; на хост не ставится ничего — запрещено `npm i -g`, `pnpm install` на хосте и появление `node_modules` на хостовой файловой системе. `docker-compose.dev.yml` поднимает инфраструктуру (`postgres`, `redis`, `mailpit`) и сервисы приложения (`web`, `worker`, `scheduler`) из одного dev-образа. Исходники монтируются с хоста (hot reload), а `node_modules` и кэш Next.js лежат в именованных docker volume. Версия pnpm зафиксирована в `docker/dev.Dockerfile`. Команды выполнения — `docker compose -f docker-compose.dev.yml run --rm web pnpm ...` (или корневые pnpm-скрипты `up`, `down`, `logs`, `ps`, `setup`, `typecheck`, `lint`, `test`).
 
 **Prod.** Всё в Docker: образы `web`, `worker`, `scheduler` собираются из одного монорепо, зависимости ставятся внутрь образа (`pnpm install --frozen-lockfile`), исходники не монтируются, миграции применяются при старте, есть healthcheck. `docker-compose.yml` описывает прод-стек.
 
-**Альтернатива (не выбрана).** Полный dev в контейнерах с `node_modules` в именованном volume. Работает, но медленнее на файлах и требует пересборки при добавлении пакетов.
+**Хранилище файлов.** В dev в compose нет MinIO/S3: обложки и артефакты — локальный storage внутри контейнера (провайдер `storage` в `packages/agents`). Смена на внешний хранилище в проде — настройка env, не код.
 
 Порты dev: web `3000`, postgres `5432`, redis `6379`, mailpit UI `8025`, mailpit SMTP `1025`.
 
@@ -216,7 +216,7 @@ Webhook: `POST` на URL клиента, событие `article.published`, з�
 ## 13. Этапы и критерии готовности
 
 **M0 — каркас.** Монорепо, pnpm-workspaces, Drizzle-схема и миграции, `docker-compose.dev.yml`, auth (регистрация/вход/верификация), i18n-каркас, лендинг-заглушка.
-Готово, когда: `docker compose -f docker-compose.dev.yml up -d && pnpm dev` поднимает приложение, регистрация и вход работают, миграции применяются с нуля.
+Готово, когда: `docker compose -f docker-compose.dev.yml up -d` поднимает приложение, регистрация и вход работают, миграции применяются с нуля.
 
 **M1 — сквозной срез.** Создание Project по URL, `crawl`, `research`, `outline`, `write`, `meta`, обложка, выдача статьи через API.
 Готово, когда: ввёл URL → через несколько минут статья доступна в `GET /api/v1/articles`, себестоимость видна в админке, повторный запуск не создаёт дубль.
@@ -249,7 +249,7 @@ Webhook: `POST` на URL клиента, событие `article.published`, з�
 
 Замечания:
 
-- pnpm ставим через `npm i -g pnpm` (corepack в этом окружении не смог сходить в реестр).
+- pnpm ставится в dev-образ через `docker/dev.Dockerfile`; на хост ничего не ставится (запрещено: `npm i -g pnpm`, corepack, `pnpm install` на хосте).
 - TypeScript 7 — новая мажорная версия; если сборка заспорит, откатываемся на 5.x.
 - Redis уже есть в Docker на машине под другими проектами; наш контейнер поднимаем на отдельном порту, чтобы не мешать.
 
