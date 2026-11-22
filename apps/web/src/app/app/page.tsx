@@ -77,7 +77,12 @@ export default async function AppPage() {
               return (
                 <li key={row.id} className="grid gap-2 p-4 sm:grid-cols-[1fr_auto] sm:items-baseline">
                   <div className="min-w-0 space-y-1">
-                    <p className="truncate font-medium text-neutral-900">{row.name}</p>
+                    <Link
+                      href={`/app/projects/${row.id}`}
+                      className="truncate font-medium text-neutral-900 underline hover:text-neutral-700"
+                    >
+                      {row.name}
+                    </Link>
                     <p className="truncate text-sm text-neutral-500">{row.url}</p>
                   </div>
                   <span className="text-sm text-neutral-500">

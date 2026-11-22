@@ -196,6 +196,54 @@ export const en = {
       backToApp: 'Back to the app',
     },
 
+    /** Страница одного проекта: детали, идеи, статьи и кнопка «Generate now». */
+    project: {
+      back: 'Back to your sites',
+      nameLabel: 'Name',
+      urlLabel: 'URL',
+      languageLabel: 'Language',
+      modeLabel: 'Mode',
+      statusLabel: 'Status',
+      nextRunLabel: 'Next run',
+      creditsLabel: 'Credits',
+      generateCta: 'Generate now',
+      approveCta: 'Approve',
+      approveHint: 'Approving moves the article to ready; it becomes visible through the public API.',
+      generateHint:
+        'Queues the project for the next scheduler tick; the agent decides whether to write an article.',
+      ideasHeading: 'Content plan',
+      ideasEmpty: 'No ideas yet. The agent will draft the content plan after the first run.',
+      ideasStatusLabel: 'Status',
+      articlesHeading: 'Articles',
+      articlesEmpty: 'No articles yet. Press “Generate now” to start the first one.',
+      articlesStatusLabel: 'Status',
+      articlesDateLabel: 'Date',
+      articlesCostLabel: 'Cost',
+      articleStatuses: {
+        planned: 'Planned',
+        generating: 'Generating',
+        review: 'In review',
+        ready: 'Ready',
+        published: 'Published',
+        failed: 'Failed',
+      },
+      ideaStatuses: {
+        planned: 'Planned',
+        used: 'Used',
+        skipped: 'Skipped',
+      },
+      modes: {
+        review: 'Review',
+        autopilot: 'Autopilot',
+      },
+      projectStatuses: {
+        new: 'New',
+        crawling: 'Crawling',
+        ready: 'Ready',
+        error: 'Error',
+      },
+    },
+
     /**
      * Подпись ошибки под кодом из `?error=`. Список замкнутый (APP_ERROR_CODES):
      * в URL мы никогда не пишем человеческий текст, поэтому и показать умеем

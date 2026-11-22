@@ -189,6 +189,53 @@ export const ru: Dictionary = {
       backToApp: 'Вернуться в приложение',
     },
 
+    project: {
+      back: 'К списку сайтов',
+      nameLabel: 'Название',
+      urlLabel: 'URL',
+      languageLabel: 'Язык',
+      modeLabel: 'Режим',
+      statusLabel: 'Статус',
+      nextRunLabel: 'Ближайший запуск',
+      creditsLabel: 'Кредиты',
+      generateCta: 'Сгенерировать сейчас',
+      approveCta: 'Одобрить',
+      approveHint: 'После одобрения статья становится готовой и видна в публичном API.',
+      generateHint:
+        'Ставит проект в очередь ближайшего тика планировщика — агент сам решит, пора ли писать статью.',
+      ideasHeading: 'Контент-план',
+      ideasEmpty: 'Идей пока нет. Агент составит контент-план после первого запуска.',
+      ideasStatusLabel: 'Статус',
+      articlesHeading: 'Статьи',
+      articlesEmpty: 'Статей пока нет. Нажмите «Сгенерировать сейчас», чтобы написать первую.',
+      articlesStatusLabel: 'Статус',
+      articlesDateLabel: 'Дата',
+      articlesCostLabel: 'Себестоимость',
+      articleStatuses: {
+        planned: 'Запланирована',
+        generating: 'Генерация',
+        review: 'На проверке',
+        ready: 'Готова',
+        published: 'Опубликована',
+        failed: 'Ошибка',
+      },
+      ideaStatuses: {
+        planned: 'В плане',
+        used: 'Использована',
+        skipped: 'Отложена',
+      },
+      modes: {
+        review: 'С проверкой',
+        autopilot: 'Автопилот',
+      },
+      projectStatuses: {
+        new: 'Новый',
+        crawling: 'Обход',
+        ready: 'Готов',
+        error: 'Ошибка',
+      },
+    },
+
     projects: {
       heading: 'Ваши сайты',
       addCta: 'Добавить сайт',
