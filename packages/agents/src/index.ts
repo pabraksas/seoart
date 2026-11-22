@@ -9,6 +9,7 @@
  */
 
 export * from './images';
+export * from './ideation';
 export * from './llm';
 export * from './mail';
 export * from './pipeline';
