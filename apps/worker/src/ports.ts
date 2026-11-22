@@ -12,14 +12,20 @@ import { getDb, type Db } from '@seobot/db';
 import { getEnv, type Env } from '@seobot/shared';
 import { buildPipelineDeps, llmModelLabel } from './deps';
 import type { ArticleGeneratePorts } from './generate';
-import { createRepository, type GenerationRepository, type SchedulerRepository } from './repository';
+import type { IdeationJobPorts } from './ideation-job';
+import { createRepository, type Repository } from './repository';
 
 /** Готовые к работе зависимости процесса. */
 export interface WorkerRuntime {
   readonly env: Env;
   readonly db: Db;
-  readonly repo: GenerationRepository & SchedulerRepository;
+  readonly repo: Repository;
   readonly generatePorts: ArticleGeneratePorts;
+  /**
+   * Онбординг идей для планировщика: те же провайдеры, что у генерации, и тот
+   * же репозиторий — генерация идей ничего не списывает и статей не создаёт.
+   */
+  readonly ideationPorts: IdeationJobPorts;
 }
 
 /**
@@ -37,5 +43,9 @@ export function createRuntime(env: Env = getEnv(), db: Db = getDb()): WorkerRunt
     modelLabel: (step) => llmModelLabel(step, env),
     runPipeline,
   };
-  return { env, db, repo, generatePorts };
+  const ideationPorts: IdeationJobPorts = {
+    repo,
+    buildDeps: (language: string) => buildPipelineDeps(language, env),
+  };
+  return { env, db, repo, generatePorts, ideationPorts };
 }

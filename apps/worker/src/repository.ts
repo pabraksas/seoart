@@ -1,8 +1,9 @@
 /**
  * Доступ к базе для воркера.
  *
- * Здесь живёт весь SQL генерации и планировщика; оркестрация (`generate.ts`,
- * `scheduler.ts`) работает с интерфейсами и в тестах подменяет их заглушкой —
+ * Здесь живёт весь SQL генерации, планировщика и онбординга идей; оркестрация
+ * (`generate.ts`, `scheduler.ts`, `ideation-job.ts`) работает с интерфейсами и
+ * в тестах подменяет их заглушкой —
  * иначе «проверить, что кредит вернулся» означало бы поднимать Postgres.
  *
  * Почему `db.$client`, а не drizzle-билдеры: `drizzle-orm` не является
@@ -42,6 +43,10 @@ export interface DueProject {
   readonly id: string;
   readonly accountId: string;
   readonly name: string;
+  /** Адрес сайта: с него начинает обход онбординг идей. */
+  readonly siteUrl: string;
+  /** `projects.language`: нужен краулеру и генератору идей. */
+  readonly language: string;
   readonly mode: string;
   readonly postsPerWeek: number;
   readonly preferredWeekday: number | null;
@@ -168,6 +173,62 @@ export interface SchedulerRepository {
   scheduleArticle(input: ScheduleArticleInput): Promise<ScheduleResult>;
 }
 
+/** Строка `keywords`, которую пишет онбординг. Ключ идемпотентности — `(project_id, phrase)`. */
+export interface KeywordInsert {
+  readonly phrase: string;
+  readonly intent: string;
+  readonly source: string;
+  readonly priority: number;
+}
+
+/** Строка `ideas` из онбординга. `keywordPhrase` ссылается на `KeywordInsert` или на уже существующий ключ. */
+export interface IdeaInsert {
+  readonly title: string;
+  readonly angle: string | null;
+  readonly priority: number;
+  readonly keywordPhrase: string | null;
+}
+
+/** Идея, записанная онбордингом, в форме, пригодной для `PlannedIdea`. */
+export interface SeededIdea {
+  readonly id: string;
+  readonly title: string;
+  readonly angle: string | null;
+  readonly keywordId: string | null;
+  readonly keyword: string | null;
+  readonly priority: number;
+  /** Строка enum `idea_status`: вставленные идеи всегда `planned`. */
+  readonly status: string;
+  readonly notBefore: Date | null;
+}
+
+/** Доступ к базе для онбординга: проверка пустоты очереди идей, чтение контекста, пакетная запись. */
+export interface IdeationRepository {
+  /** Число идей `planned`; 0 — онбординг нужен и допустим. */
+  plannedIdeasCount(projectId: string): Promise<number>;
+  /** Все заголовки идей проекта (любой статус) — отсев дублей в промпте. */
+  existingIdeaTitles(projectId: string, limit: number): Promise<string[]>;
+  /** Все фразы keywords проекта — чтобы не дублировать ключевик с другим регистром. */
+  existingKeywordPhrases(projectId: string, limit: number): Promise<string[]>;
+  /** Пакетная запись keywords + ideas идемпотентно (ON CONFLICT DO NOTHING по phrase). */
+  insertIdeationBatch(input: {
+    projectId: string;
+    keywords: readonly KeywordInsert[];
+    ideas: readonly IdeaInsert[];
+  }): Promise<SeededIdea[]>;
+  /** Пометить проект ошибкой, не меняя next_run_at: админ видит причину и может починить. */
+  markProjectError(projectId: string): Promise<void>;
+}
+
+/** Репозиторий воркера: генерация + планировщик + онбординг. */
+export type Repository = GenerationRepository & SchedulerRepository & IdeationRepository;
+
+/** Колонки `keywords` для пакетной вставки онбординга (порядок задаёт `sql()`-хелпер). */
+const KEYWORD_COLUMNS = ['project_id', 'phrase', 'intent', 'source', 'priority'] as const;
+
+/** Колонки `ideas` для пакетной вставки онбординга. */
+const IDEA_COLUMNS = ['project_id', 'keyword_id', 'title', 'angle', 'priority', 'status'] as const;
+
 /** Целое из строки/числа: postgres.js отдаёт `int4` числом, `count()` — строкой. */
 function toInt(value: unknown, fallback = 0): number {
   const parsed = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
@@ -209,13 +270,13 @@ function toIso(value: Date): string {
 }
 
 /**
- * Реализация обоих интерфейсов поверх `db.$client` (postgres.js).
+ * Реализация всех интерфейсов поверх `db.$client` (postgres.js).
  *
- * Одна фабрика на два интерфейса намеренно: запросы планировщика и генерации
- * работают с одними и теми же таблицами, и держать два подключения
+ * Одна фабрика на три интерфейса намеренно: запросы планировщика, генерации и
+ * онбординга работают с одними и теми же таблицами, и держать три подключения
  * («один на процесс» по правилам `@seobot/db») было бы правдой лишь наполовину.
  */
-export function createRepository(db: Db): GenerationRepository & SchedulerRepository {
+export function createRepository(db: Db): Repository {
   const sql = db.$client;
 
   async function loadArticle(articleId: string): Promise<ArticleForGeneration | null> {
@@ -442,6 +503,8 @@ export function createRepository(db: Db): GenerationRepository & SchedulerReposi
         id,
         account_id,
         name,
+        url AS site_url,
+        language,
         mode::text AS mode,
         posts_per_week,
         preferred_weekday,
@@ -457,6 +520,8 @@ export function createRepository(db: Db): GenerationRepository & SchedulerReposi
       id: String(row['id']),
       accountId: String(row['account_id']),
       name: String(row['name']),
+      siteUrl: String(row['site_url'] ?? ''),
+      language: String(row['language'] ?? 'en'),
       mode: String(row['mode']),
       postsPerWeek: toInt(row['posts_per_week'], 1),
       preferredWeekday:
@@ -603,6 +668,160 @@ export function createRepository(db: Db): GenerationRepository & SchedulerReposi
     });
   }
 
+  /**
+   * Число идей `planned` у проекта — по нему планировщик решает, нужен ли
+   * онбординг.
+   *
+   * `not_before` в счёт не входит: идея, запланированная на потом, — это всё
+   * ещё идея, и перегенерировать очередь из-за неё означало бы платить модели
+   * каждые 15 минут. Такой проект тик просто пропускает до наступления даты.
+   */
+  async function plannedIdeasCount(projectId: string): Promise<number> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT COUNT(*) AS count
+      FROM ideas
+      WHERE project_id = ${projectId} AND status = 'planned'
+    `;
+    return toInt(rows[0]?.['count'], 0);
+  }
+
+  /** Заголовки всех идей проекта: генератор идей не должен предлагать то, что уже писали. */
+  async function existingIdeaTitles(projectId: string, limit: number): Promise<string[]> {
+    const safeLimit = Math.max(0, Math.trunc(limit));
+    if (safeLimit === 0) {
+      return [];
+    }
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT title
+      FROM ideas
+      WHERE project_id = ${projectId}
+      ORDER BY created_at DESC
+      LIMIT ${safeLimit}
+    `;
+    return rows.map((row) => String(row['title']));
+  }
+
+  /** Фразы всех ключевиков проекта: они переиспользуются, а не копируются с другим регистром. */
+  async function existingKeywordPhrases(projectId: string, limit: number): Promise<string[]> {
+    const safeLimit = Math.max(0, Math.trunc(limit));
+    if (safeLimit === 0) {
+      return [];
+    }
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT phrase
+      FROM keywords
+      WHERE project_id = ${projectId}
+      ORDER BY created_at DESC
+      LIMIT ${safeLimit}
+    `;
+    return rows.map((row) => String(row['phrase']));
+  }
+
+  /**
+   * Пакетная запись онбординга: сперва ключевики одной пачкой (дубли фраз
+   * молча отбрасывает уникальный индекс), затем идеи той же пачкой.
+   *
+   * Порядок важен: идея ссылается на `keywords.id`, а его мы узнаём из
+   * `SELECT` после вставки — он же находит и фразы, которые в проекте уже
+   * были (их идеи и должны получить, а не плодить копию с другим регистром).
+   * Всё в одной транзакции: половины идей быть не должно.
+   */
+  async function insertIdeationBatch(input: {
+    projectId: string;
+    keywords: readonly KeywordInsert[];
+    ideas: readonly IdeaInsert[];
+  }): Promise<SeededIdea[]> {
+    if (input.keywords.length === 0 && input.ideas.length === 0) {
+      return [];
+    }
+
+    return sql.begin(async (tx) => {
+      if (input.keywords.length > 0) {
+        const rows = input.keywords.map((keyword) => ({
+          project_id: input.projectId,
+          phrase: keyword.phrase,
+          intent: keyword.intent,
+          source: keyword.source,
+          priority: keyword.priority,
+        }));
+        await tx`
+          INSERT INTO keywords ${tx(rows, KEYWORD_COLUMNS)}
+          ON CONFLICT (project_id, phrase) DO NOTHING
+        `;
+      }
+
+      const phrases = [
+        ...new Set([
+          ...input.keywords.map((keyword) => keyword.phrase),
+          ...input.ideas
+            .map((idea) => idea.keywordPhrase)
+            .filter((phrase): phrase is string => phrase !== null && phrase !== ''),
+        ]),
+      ];
+      /** Точная фраза → id строки `keywords` (вставленной или бывшей в проекте). */
+      const idByPhrase = new Map<string, string>();
+      if (phrases.length > 0) {
+        const found: Array<Record<string, unknown>> = await tx`
+          SELECT id, phrase
+          FROM keywords
+          WHERE project_id = ${input.projectId} AND phrase = ANY(${phrases}::text[])
+        `;
+        for (const row of found) {
+          idByPhrase.set(String(row['phrase']), String(row['id']));
+        }
+      }
+      /** Обратная связь нужна, чтобы вернуть идее её фразу вместе с id. */
+      const phraseById = new Map<string, string>();
+      for (const [phrase, id] of idByPhrase) {
+        phraseById.set(id, phrase);
+      }
+
+      if (input.ideas.length === 0) {
+        return [];
+      }
+      const ideaRows = input.ideas.map((idea) => ({
+        project_id: input.projectId,
+        keyword_id:
+          idea.keywordPhrase === null ? null : (idByPhrase.get(idea.keywordPhrase) ?? null),
+        title: idea.title,
+        angle: idea.angle,
+        priority: idea.priority,
+        status: 'planned',
+      }));
+      const inserted: Array<Record<string, unknown>> = await tx`
+        INSERT INTO ideas ${tx(ideaRows, IDEA_COLUMNS)}
+        RETURNING id, title, angle, priority, keyword_id, not_before, status::text AS status
+      `;
+
+      return inserted.map((row) => {
+        const keywordId = toText(row['keyword_id']);
+        return {
+          id: String(row['id']),
+          title: String(row['title']),
+          angle: toText(row['angle']),
+          keywordId,
+          keyword: keywordId === null ? null : (phraseById.get(keywordId) ?? null),
+          priority: toInt(row['priority'], 0),
+          status: String(row['status'] ?? 'planned'),
+          notBefore: toDate(row['not_before']),
+        };
+      });
+    });
+  }
+
+  /**
+   * Проект в `error`: онбординг не получился. `next_run_at` не трогаем —
+   * слот сдвинет планировщик, и до следующего раза админ успеет починить
+   * адрес сайта или ключ модели.
+   */
+  async function markProjectError(projectId: string): Promise<void> {
+    await sql`
+      UPDATE projects
+      SET status = 'error', updated_at = NOW()
+      WHERE id = ${projectId}
+    `;
+  }
+
   return {
     loadArticle,
     loadRelatedArticles,
@@ -620,5 +839,10 @@ export function createRepository(db: Db): GenerationRepository & SchedulerReposi
     takenSlugs,
     shiftNextRun,
     scheduleArticle,
+    plannedIdeasCount,
+    existingIdeaTitles,
+    existingKeywordPhrases,
+    insertIdeationBatch,
+    markProjectError,
   };
 }

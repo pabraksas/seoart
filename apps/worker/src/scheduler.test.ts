@@ -8,6 +8,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { Queue } from 'bullmq';
+import type { IdeaCandidate, PipelineDeps, RawCandidate } from '@seobot/agents';
 
 import {
   createTickHandler,
@@ -18,13 +19,18 @@ import {
   tickProject,
   type SchedulerPorts,
 } from './scheduler';
+import type { IdeationJobPorts } from './ideation-job';
 import type { ArticleGenerateJobData, ArticleGenerateJobResult } from './queues';
 import type {
   DueProject,
+  IdeaInsert,
+  IdeationRepository,
+  KeywordInsert,
   PlannedIdea,
   ScheduleArticleInput,
   ScheduleResult,
   SchedulerRepository,
+  SeededIdea,
 } from './repository';
 
 type ArticleQueue = Queue<ArticleGenerateJobData, ArticleGenerateJobResult>;
@@ -36,6 +42,8 @@ function dueProject(overrides: Partial<DueProject> = {}): DueProject {
     id: 'project-1',
     accountId: 'account-1',
     name: 'Кофейня рога',
+    siteUrl: 'https://kovery.example/',
+    language: 'ru',
     mode: 'review',
     postsPerWeek: 1,
     preferredWeekday: 1, // понедельник
@@ -133,6 +141,106 @@ function createPorts(repo: SchedulerRepository, queue: ArticleQueue, at = NOW) {
 
 function firstCall<T>(mock: ReturnType<typeof vi.fn>): T | undefined {
   return mock.mock.calls[0]?.[0] as T | undefined;
+}
+
+/** Что онбординг-шпион найдёт в очереди и чем ответит на пустоту. */
+interface FakeIdeationOptions {
+  /** Число `planned`-идей на момент проверки (0 → онбординг запускается). */
+  readonly plannedCount?: number;
+  /** Что вернёт запись пачки: по умолчанию одна новая идея. */
+  readonly seeded?: SeededIdea[];
+  /** Ошибка обхода сайта: имитация недоступного сайта или мёртвой модели. */
+  readonly crawlError?: Error;
+}
+
+/** Новая идея по умолчанию — её планировщик и возьмёт в работу. */
+function seededIdea(overrides: Partial<SeededIdea> = {}): SeededIdea {
+  return {
+    id: 'idea-new',
+    title: 'Как ухаживать за кожаным диваном',
+    angle: 'средства и периодичность',
+    keywordId: 'keyword-new',
+    keyword: 'уход за кожаным диваном',
+    priority: 7,
+    status: 'planned',
+    notBefore: null,
+    ...overrides,
+  };
+}
+
+/**
+ * Онбординг-шпион: репозиторий, обход и генератор идей на заглушках — ни базы,
+ * ни сети, ни ключей модели. Помнит вызовы, чтобы тест видел, запускался
+ * онбординг или нет.
+ */
+function createFakeIdeation(options: FakeIdeationOptions = {}) {
+  const markProjectError = vi.fn(async () => undefined);
+  const runCrawl = vi.fn(async (input: { readonly siteUrl: string }) => {
+    if (options.crawlError !== undefined) {
+      throw options.crawlError;
+    }
+    return {
+      artifact: {
+        pages: [{ url: input.siteUrl, path: '/', title: 'Главная', isKey: true }],
+        brandSummary: 'Магазин мебели из кожи',
+        sitemapUsed: false,
+      },
+      usage: [],
+    };
+  });
+  const collectCandidates = vi.fn(async (): Promise<RawCandidate[]> =>
+    Array.from({ length: 25 }, (_unused, index) => ({
+      phrase: `кандидат ${index + 1}`,
+      normalized: `кандидат ${index + 1}`,
+      occurrences: 1,
+      inKeyPage: false,
+      sources: new Set<IdeaCandidate['source']>(['sitemap']),
+    })),
+  );
+  const generateIdeas = vi.fn(async () => [
+    {
+      title: 'Как ухаживать за кожаным диваном',
+      angle: 'средства и периодичность',
+      keyword: 'уход за кожаным диваном',
+      intent: 'informational' as const,
+      priority: 7,
+      source: 'sitemap' as const,
+    },
+  ]);
+  const insertIdeationBatch = vi.fn(
+    async (_input: {
+      projectId: string;
+      keywords: readonly KeywordInsert[];
+      ideas: readonly IdeaInsert[];
+    }) => options.seeded ?? [seededIdea()],
+  );
+  const plannedIdeasCount = vi.fn(async () => options.plannedCount ?? 0);
+
+  const repo = {
+    plannedIdeasCount,
+    existingIdeaTitles: vi.fn(async () => []),
+    existingKeywordPhrases: vi.fn(async () => []),
+    insertIdeationBatch,
+    markProjectError,
+  } as unknown as IdeationRepository;
+
+  const ports: IdeationJobPorts = {
+    repo,
+    buildDeps: () => ({ llm: {}, serp: {}, suggest: {} }) as unknown as PipelineDeps,
+    runCrawl,
+    collectCandidates,
+    generateIdeas,
+  };
+
+  return {
+    ports,
+    plannedIdeasCount,
+    insertIdeationBatch,
+    markProjectError,
+    runCrawl,
+    collectCandidates,
+    generateIdeas,
+  };
 }
 
 describe('тикер: проекты с наступившим слотом', () => {
@@ -236,6 +344,122 @@ describe('тикер: штатные пропуски', () => {
     expect(add).not.toHaveBeenCalled();
     expect(shiftNextRun).not.toHaveBeenCalled();
     expect(logs.join('\n')).toContain('stale_slot');
+  });
+});
+
+describe('тикер: онбординг идей', () => {
+  it('своих идей нет, онбординг дал — статья создана этим же тиком', async () => {
+    const { repo, scheduleArticle } = createFakeRepo({ idea: null });
+    const { queue, add } = createFakeQueue();
+    const ideation = createFakeIdeation();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(runScheduledGeneration({ ...ports, ideation: ideation.ports })).resolves.toBe(1);
+
+    expect(ideation.runCrawl).toHaveBeenCalledTimes(1);
+    expect(ideation.generateIdeas).toHaveBeenCalledTimes(1);
+    expect(ideation.insertIdeationBatch).toHaveBeenCalledTimes(1);
+
+    const input = firstCall<ScheduleArticleInput>(scheduleArticle);
+    expect(input).toMatchObject({
+      projectId: 'project-1',
+      ideaId: 'idea-new',
+      title: 'Как ухаживать за кожаным диваном',
+    });
+    // Slug — из заголовка новой идеи, а не заглушка.
+    expect(input?.slug).toMatch(/^kak-/);
+    // Одна задача и, соответственно, один кредит: за сам онбординг не платим.
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(logs.join('\n')).toContain('запускаю онбординг');
+    expect(logs.join('\n')).toContain('беру её в работу тем же тиком');
+  });
+
+  it('идея есть — обход и генерация не вызываются вовсе', async () => {
+    const { repo } = createFakeRepo();
+    const { queue } = createFakeQueue();
+    const ideation = createFakeIdeation();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(runScheduledGeneration({ ...ports, ideation: ideation.ports })).resolves.toBe(1);
+
+    expect(ideation.plannedIdeasCount).not.toHaveBeenCalled();
+    expect(ideation.runCrawl).not.toHaveBeenCalled();
+    expect(ideation.generateIdeas).not.toHaveBeenCalled();
+  });
+
+  it('идеи planned уже есть (просто не наступили) — генерация идей не повторяется', async () => {
+    const { repo, shiftNextRun } = createFakeRepo({ idea: null });
+    const { queue, add } = createFakeQueue();
+    const ideation = createFakeIdeation({ plannedCount: 12 });
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(runScheduledGeneration({ ...ports, ideation: ideation.ports })).resolves.toBe(0);
+
+    expect(ideation.plannedIdeasCount).toHaveBeenCalledTimes(1);
+    expect(ideation.runCrawl).not.toHaveBeenCalled();
+    expect(ideation.insertIdeationBatch).not.toHaveBeenCalled();
+    expect(ideation.markProjectError).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
+    expect(shiftNextRun).toHaveBeenCalledTimes(1);
+    expect(logs.join('\n')).toContain('идей planned 12, генерация не нужна');
+  });
+
+  it('онбординг не дал идей — штатный no_ideas, проект не помечается ошибкой', async () => {
+    const { repo, shiftNextRun } = createFakeRepo({ idea: null });
+    const { queue, add } = createFakeQueue();
+    const ideation = createFakeIdeation({ seeded: [] });
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), { ...ports, ideation: ideation.ports })).resolves.toBe('no_ideas');
+
+    expect(ideation.insertIdeationBatch).toHaveBeenCalledTimes(1);
+    expect(ideation.markProjectError).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
+    expect(shiftNextRun).toHaveBeenCalledTimes(1);
+    expect(logs.join('\n')).toContain('нет ни одной идеи planned');
+  });
+
+  it('сбой онбординга одного проекта не мешает второму', async () => {
+    const projects = [
+      dueProject({ id: 'project-bad', siteUrl: 'https://bad.example/' }),
+      dueProject({ id: 'project-good', siteUrl: 'https://good.example/' }),
+    ];
+    const scheduleArticle = vi.fn(async (input: ScheduleArticleInput) => {
+      await input.afterInsert(`article-of-${input.ideaId}`);
+      return { ok: true as const, articleId: `article-of-${input.ideaId}` };
+    });
+    const repo = {
+      dueProjects: vi.fn(async () => projects),
+      nextPlannedIdea: vi.fn(async () => null),
+      takenSlugs: vi.fn(async () => []),
+      shiftNextRun: vi.fn(async () => undefined),
+      scheduleArticle,
+    } as unknown as SchedulerRepository;
+
+    const { queue, add } = createFakeQueue();
+    const ideation = createFakeIdeation({ crawlError: new Error('сайт недоступен') });
+    // Падает только обход «плохого» сайта; хорошему онбординг отвечает идеей.
+    ideation.runCrawl.mockImplementation(async (input: { readonly siteUrl: string }) => {
+      if (input.siteUrl.includes('bad')) {
+        throw new Error('сайт недоступен');
+      }
+      return {
+        artifact: {
+          pages: [{ url: input.siteUrl, path: '/', title: 'Главная', isKey: true }],
+          brandSummary: 'Магазин мебели из кожи',
+          sitemapUsed: false,
+        },
+        usage: [],
+      };
+    });
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(runScheduledGeneration({ ...ports, ideation: ideation.ports })).resolves.toBe(1);
+
+    expect(ideation.markProjectError).toHaveBeenCalledTimes(1);
+    expect(ideation.markProjectError).toHaveBeenCalledWith('project-bad');
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(logs.join('\n')).toContain('сайт недоступен');
   });
 });
 

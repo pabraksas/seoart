@@ -12,6 +12,12 @@
  * (кредиты кончаются чаще, чем всё остальное, и молчание здесь читается как
  * поломка).
  *
+ * Идеи у проекта, впрочем, тоже могут не кончаться, а ещё не начаться. Тогда
+ * тик сначала наполняет очередь сам — онбордингом (`ideation-job.ts`: обход
+ * сайта и генератор идей, без списания кредита) — и только если после него
+ * идеи так и нет, это `no_ideas`. Проект с сорванным онбордингом помечается
+ * `status = 'error'`, но соседние проекты тика продолжают.
+ *
  * Структура та же, что была: что делать на тике — `runScheduledGeneration`,
  * как часто — `schedulerTickMs()`, цикл с чистой остановкой — `startScheduler()`.
  *
@@ -30,10 +36,11 @@ import {
   type ArticleGenerateJobResult,
 } from './queues';
 import { describeError } from './errors';
+import { plannedFromSeed, runIdeationForProject, type IdeationJobPorts } from './ideation-job';
 import { nextRunAt } from './schedule';
 import { slugifyTitle, uniqueSlug } from './slug';
 import { createRuntime } from './ports';
-import type { DueProject, SchedulerRepository } from './repository';
+import type { DueProject, PlannedIdea, SchedulerRepository } from './repository';
 
 /** Интервал тика по умолчанию: 15 минут. */
 export const DEFAULT_SCHEDULER_TICK_MS = 900_000;
@@ -91,6 +98,12 @@ export interface SchedulerPorts {
   readonly limit?: number;
   /** Пауза для проекта без кредитов (по умолчанию `NO_CREDITS_RETRY_MS`). */
   readonly noCreditsRetryMs?: number;
+  /**
+   * Онбординг идей: чем наполнить очередь проекта, у которого её нет. Без него
+   * пустая очередь остаётся штатным пропуском `no_ideas` — так работают тесты
+   * и прогоны без ключей модели.
+   */
+  readonly ideation?: IdeationJobPorts;
 }
 
 /** Чем закончился разбор одного проекта. */
@@ -128,6 +141,46 @@ export function projectNextRunAt(project: DueProject, at: Date): Date {
 }
 
 /**
+ * Идея для тика: сначала своя очередь проекта, если она пуста — онбординг.
+ *
+ * Онбординг вправе ничего не дать (генерация не удалось или проект уже наполнен
+ * другим тиком): тогда `null`, и `tickProject` оформляет штатный пропуск.
+ * Логи онбординга идут в те же потоки, что и логи тика.
+ */
+async function pickIdeaForTick(
+  project: DueProject,
+  ports: SchedulerPorts,
+  at: Date,
+): Promise<PlannedIdea | null> {
+  const idea = await ports.repo.nextPlannedIdea(project.id, at);
+  if (idea !== null) {
+    return idea;
+  }
+
+  const ideation = ports.ideation;
+  if (ideation === undefined) {
+    return null;
+  }
+
+  const seeded = await runIdeationForProject(project, {
+    ...ideation,
+    now: (): Date => at,
+    log: ports.log,
+    errorLog: ports.errorLog,
+  });
+  if (seeded === null) {
+    return null;
+  }
+
+  const log = ports.log ?? ((message: string): void => console.log(message));
+  log(
+    `scheduler: «${project.name}» — онбординг дал первую идею «${seeded.title}», ` +
+      'беру её в работу тем же тиком',
+  );
+  return plannedFromSeed(seeded);
+}
+
+/**
  * Один проект: идея → slug → статья + кредит + задача → новый слот.
  *
  * Транзакцию со списанием делает `repo.scheduleArticle`; постановка задачи в
@@ -140,7 +193,7 @@ export async function tickProject(
   const at = ports.now?.() ?? new Date();
   const log = ports.log ?? ((message: string): void => console.log(message));
 
-  const idea = await ports.repo.nextPlannedIdea(project.id, at);
+  const idea = await pickIdeaForTick(project, ports, at);
   if (idea === null) {
     const next = projectNextRunAt(project, at);
     await ports.repo.shiftNextRun(project.id, next);
@@ -291,7 +344,10 @@ function main(): void {
     `scheduler: старт, интервал ${tickMs} мс, очередь seobot:article.generate (pid ${process.pid})`,
   );
 
-  const stopTicker = startScheduler(tickMs, createTickHandler({ repo: runtime.repo, queue }));
+  const stopTicker = startScheduler(
+    tickMs,
+    createTickHandler({ repo: runtime.repo, queue, ideation: runtime.ideationPorts }),
+  );
 
   let stopping = false;
   const onStop = (signal: string): void => {
