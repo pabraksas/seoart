@@ -7,7 +7,9 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run"
   },
   "dependencies": {
     "@seobot/agents": "workspace:*",
@@ -18,6 +20,8 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "tsx": "4.20.6"
+    "tsx": "4.20.6",
+    "typescript": "7.0.2",
+    "vitest": "^5.1.1"
   }
 }

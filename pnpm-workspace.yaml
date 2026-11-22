@@ -7,3 +7,26 @@ allowBuilds:
   esbuild: true
   # Опциональный нативный ускоритель msgpackr: без него работает чистый JS.
   msgpackr-extract: false
+
+# typescript-eslint читает синтаксическое дерево через JS API компилятора, а в
+# нативном TypeScript 7 (7.0.2, на нём идёт `typecheck`) этого API больше нет:
+# пакеты `typescript-eslint`, `@typescript-eslint/parser` и
+# `@typescript-eslint/eslint-plugin` при загрузке бросают
+# «typescript-eslint does not support TS 7.0». Официальный путь — «side by side»
+# (см. анонс TypeScript 7.0): линтер собирается на TypeScript 6 — последней
+# ветке с JS API, — а `tsc` остаётся на седьмой.
+#
+# Работает это так: `typescript` объявлен в каждом пакете (его `tsc --noEmit`),
+# но не в корне. typescript-eslint живёт в корне, и свой peer `typescript` он
+# получает из собственного поддерева — override ниже фиксирует его на 6.0.x.
+# Так `node_modules/.bin/tsc` пакета — это 7.0.2, а компилятор, которым
+# воспользуется ESLint, — 6.0.x.
+overrides:
+  "typescript-eslint>typescript": "~6.0.3"
+  "@typescript-eslint/parser>typescript": "~6.0.3"
+  "@typescript-eslint/typescript-estree>typescript": "~6.0.3"
+  "@typescript-eslint/project-service>typescript": "~6.0.3"
+  "@typescript-eslint/tsconfig-utils>typescript": "~6.0.3"
+  "@typescript-eslint/eslint-plugin>typescript": "~6.0.3"
+  "@typescript-eslint/type-utils>typescript": "~6.0.3"
+  "@typescript-eslint/utils>typescript": "~6.0.3"
