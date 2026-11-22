@@ -70,9 +70,10 @@ function responder(request: LlmRequest): { text: string } | { object: unknown } 
   if (system.includes('фактчекер')) {
     return {
       object: {
-        markdown: ARTICLE,
+        corrections: [
+          { original: 'не греет зерно', replacement: 'не перегревает зерно', reason: 'формулировка источника' },
+        ],
         citations: [{ url: 'https://coffee.blog/kak-vybrat', quote: 'Жерновые модели мелют равномернее.' }],
-        corrections: ['Уточнена формулировка про помол'],
       },
     };
   }

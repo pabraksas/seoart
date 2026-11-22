@@ -155,6 +155,11 @@ export function buildWritePrompt(input: {
   };
 }
 
+/**
+ * Числа в тексте промпта синхронизированы с константами шага:
+ * `FACT_CHECK_MAX_CORRECTIONS`, `FACT_CHECK_MIN_ORIGINAL_CHARS` и
+ * `FACT_CHECK_MAX_EDIT_CHARS` из `./steps/factCheck.ts`.
+ */
 export function buildFactCheckPrompt(input: {
   readonly language: string;
   readonly markdown: string;
@@ -168,14 +173,19 @@ export function buildFactCheckPrompt(input: {
     system: [
       'Ты фактчекер. Проверяешь статью по списку источников: убираешь утверждения, которых нет в источниках,',
       'исправляешь опечатки и согласование, ничего не добавляешь от себя.',
-      'Отвечай строго JSON вида {"markdown":string,"citations":[{"url":string,"quote":string}],"corrections":[string]}.',
+      'Текст статьи не переписывай и не возвращай — правки применяются к нему автоматически.',
+      'Отвечай строго JSON вида {"corrections":[{"original":string,"replacement":string,"reason":string}],"citations":[{"url":string,"quote":string}]}.',
+      'corrections — список правок, не больше 25. original — фрагмент статьи (от 3 до 2000 символов),',
+      'скопированный из текста дословно, одна фраза, не целый абзац; replacement — чем заменить',
+      '(пустая строка, если фрагмент нужно удалить); reason — короткое обоснование одной строкой.',
+      'Ошибок нет — верни пустой список corrections. Целые абзацы и всю статью не присылай никогда.',
       'В citations — только адреса из списка источников и короткую цитату, подтверждающую фразу статьи.',
       `(${PROMPT_VERSION})`,
     ].join(' '),
     prompt: [
       languageLine(input.language),
       '',
-      'Статья:',
+      'Статья (верни только список правок к ней, без пересказа):',
       input.markdown,
       '',
       'Источники:',
