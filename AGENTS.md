@@ -34,7 +34,8 @@
 ## Модели и ключи в dev-среде
 
 - В разработке и в живых прогонах использовать **только бесплатные модели OpenRouter**. Платные модели и генерацию обложек через OpenAI запускать **только с явного разрешения пользователя**.
-- Значения по умолчанию для dev: `OPENROUTER_MODEL_STRONG=google/gemma-4-31b-it:free`, `OPENROUTER_MODEL_FAST=liquid/lfm-3-1.7b:free`. Модель `openrouter/free` не использовать: работает плохо.
+- Значения по умолчанию для dev: `OPENROUTER_MODEL_STRONG=baidu/ernie-5.5-flash-preview:free`, `OPENROUTER_MODEL_FAST=particle-ai/particle-1:free`. Не использовать `openrouter/free`, `google/gemma-*-free`, `inclusionai/ling-3.2-flash:free` и `liquid/lfm-3-1.7b:free`: на живом прогоне они вернули пустой ответ или 429 из-за общего пула провайдера. Запасные рабочие модели: `recursive/flint-v1.0:free`, `nvidia/nemotron-3.5-super-vl:free`.
+- Бесплатные модели делят общий лимит провайдера: при 429 повторить запрос позже, не меняя модель на платную.
 - `OPENAI_API_KEY` в контейнер dev не передавать — шаг `cover-image` тогда пропускается автоматически, и прогон стоит 0.
 - Ключи передавать только на время команды через `docker compose ... run -e OPENROUTER_API_KEY=...`; в `.env`, исходники и логи их не писать.
 - Если бесплатная модель не справилась со структурированным ответом, сообщить об этом и запросить решение, а не переключаться на платную молча.

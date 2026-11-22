@@ -14,7 +14,9 @@
 
 import {
   STEP_DEFAULT_MODEL,
+  createBingSerpProvider,
   createDdgSerpProvider,
+  createFallbackSerpProvider,
   createGoogleSuggestProvider,
   createLocalStorage,
   createOpenAiImageProvider,
@@ -36,6 +38,18 @@ export function serpRegion(language: string): string | undefined {
   return undefined;
 }
 
+/** Рынок выдачи Bing (`setmkt`): по языку проекта, иначе Bing решает сам. */
+export function serpMarket(language: string): string | undefined {
+  const code = language.trim().toLowerCase();
+  if (code === 'ru') {
+    return 'ru-RU';
+  }
+  if (code === 'en') {
+    return 'en-US';
+  }
+  return undefined;
+}
+
 /**
  * Провайдеры для одного прогона. `language` — `projects.language`: он влияет
  * на регион выдачи и язык подсказок, но не на сами провайдеры.
@@ -45,6 +59,7 @@ export function serpRegion(language: string): string | undefined {
  */
 export function buildPipelineDeps(language: string, env: Env = getEnv()): PipelineDeps {
   const region = serpRegion(language);
+  const market = serpMarket(language);
   const suggestLanguage = language.trim().toLowerCase() || undefined;
 
   const openAiKey = env.OPENAI_API_KEY?.trim();
@@ -55,7 +70,13 @@ export function buildPipelineDeps(language: string, env: Env = getEnv()): Pipeli
       ...(env.OPENROUTER_MODEL_STRONG === undefined ? {} : { strongModel: env.OPENROUTER_MODEL_STRONG }),
       ...(env.OPENROUTER_MODEL_FAST === undefined ? {} : { fastModel: env.OPENROUTER_MODEL_FAST }),
     }),
-    serp: createDdgSerpProvider(region === undefined ? {} : { region }),
+    // Bing первый: DDG на живом прогоне отвечает 202 и капчей, то есть нулём
+    // результатов, а `research` без источников падает. Порядок — основной и
+    // запасной: берём первый непустой ответ.
+    serp: createFallbackSerpProvider([
+      createBingSerpProvider(market === undefined ? {} : { market }),
+      createDdgSerpProvider(region === undefined ? {} : { region }),
+    ]),
     suggest: createGoogleSuggestProvider(
       suggestLanguage === undefined ? {} : { language: suggestLanguage },
     ),

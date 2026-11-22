@@ -16,11 +16,16 @@ export interface SerpResult {
   readonly snippet: string;
 }
 
-/** Источник поисковой выдачи. Реализации: DuckDuckGo, позже — платные API. */
+/** Отмена одного запроса выдачи: снятая задача очереди не должна его докачивать. */
+export interface SerpCallOptions {
+  readonly signal?: AbortSignal;
+}
+
+/** Источник поисковой выдачи. Реализации: Bing, DuckDuckGo, позже — платные API. */
 export interface SerpProvider {
   readonly name: string;
   /** Выдача по запросу, не больше `limit` строк. */
-  search(query: string, limit: number): Promise<SerpResult[]>;
+  search(query: string, limit: number, callOptions?: SerpCallOptions): Promise<SerpResult[]>;
 }
 
 /**
