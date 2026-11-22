@@ -14,7 +14,7 @@
  *   упрётся в потолок токенов.
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import {
   outlineArtifactSchema,
   type OutlineArtifact,
@@ -43,6 +43,8 @@ export interface OutlineInput {
   readonly wordsTarget: WordsTarget;
   readonly model?: ModelAlias;
   readonly temperature?: number;
+  /** Потолок длины ответа: по умолчанию `LLM_MAX_OUTPUT_TOKENS.outline`. */
+  readonly maxTokens?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -151,6 +153,7 @@ export async function runOutline(
       system: prompt.system,
       model: input.model ?? STEP_DEFAULT_MODEL.outline,
       temperature: input.temperature ?? 0.4,
+      maxTokens: input.maxTokens ?? LLM_MAX_OUTPUT_TOKENS.outline,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     },
     rawOutlineSchema,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import { MIN_SECTION_WORDS, normalizeOutline, runOutline, rawOutlineSchema } from './outline';
 import { stubLlm } from '../testSupport';
 import type { PipelineDeps } from '../types';
@@ -114,5 +115,19 @@ describe('runOutline', () => {
       runOutline(baseInput, { ...depsWith({}), llm }),
     ).rejects.toBeInstanceOf(Error);
     expect(llm.structuredCalls[0]?.model).toBe('strong');
+  });
+
+  it('задаёт явный потолок выхода для плана', async () => {
+    const llm = stubLlm(() => ({ object: { sections: [{ heading: 'Помол' }, { heading: 'Покупка' }, { heading: 'Выводы' }] } }));
+    await runOutline(baseInput, { ...depsWith({}), llm });
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(LLM_MAX_OUTPUT_TOKENS.outline);
+  });
+
+  it('вход `maxTokens` важнее константы', async () => {
+    const llm = stubLlm(() => ({ object: { sections: [{ heading: 'Помол' }, { heading: 'Покупка' }, { heading: 'Выводы' }] } }));
+    await runOutline({ ...baseInput, maxTokens: 900 }, { ...depsWith({}), llm });
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(900);
   });
 });

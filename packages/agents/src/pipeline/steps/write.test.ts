@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import {
   WRITE_MIN_WORDS,
   markdownHeadings,
@@ -8,7 +9,7 @@ import {
   runWrite,
 } from './write';
 import { stubLlm } from '../testSupport';
-import type { OutlineArtifact, ResearchArtifact } from '../artifacts';
+import { writeArtifactSchema, type OutlineArtifact, type ResearchArtifact } from '../artifacts';
 import type { PipelineDeps } from '../types';
 
 /**
@@ -119,5 +120,27 @@ describe('runWrite', () => {
     await runWrite(baseInput, { ...depsWith(''), llm });
 
     expect(llm.textCalls[0]?.model).toBe('strong');
+  });
+
+  it('задаёт явный потолок выхода — иначе шлюз обрежет статью', async () => {
+    const llm = stubLlm(() => ({ text: article(['Виды помольных систем', 'Что проверить в магазине', 'Выводы']) }));
+    await runWrite(baseInput, { ...depsWith(''), llm });
+
+    expect(llm.textCalls[0]?.maxTokens).toBe(LLM_MAX_OUTPUT_TOKENS.write);
+  });
+
+  it('вход `maxTokens` важнее константы', async () => {
+    const llm = stubLlm(() => ({ text: article(['Виды помольных систем', 'Что проверить в магазине', 'Выводы']) }));
+    await runWrite({ ...baseInput, maxTokens: 1234 }, { ...depsWith(''), llm });
+
+    expect(llm.textCalls[0]?.maxTokens).toBe(1234);
+  });
+});
+
+describe('writeArtifactSchema', () => {
+  it('по-прежнему отвергает короткий markdown: объём статьи не снижаем', () => {
+    expect(() => writeArtifactSchema.parse({ markdown: 'Коротко.', words: 1 })).toThrowError(
+      /Поле короче допустимого: markdown/,
+    );
   });
 });

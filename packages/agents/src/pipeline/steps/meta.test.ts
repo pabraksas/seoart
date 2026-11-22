@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { AppError } from '@seobot/shared';
+import { AppError, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import { META_DESCRIPTION_MAX, META_TAGS_MAX, META_TITLE_MAX, metaSlug, runMeta } from './meta';
 import { stubLlm } from '../testSupport';
 import type { PipelineDeps } from '../types';
@@ -94,6 +94,20 @@ describe('runMeta', () => {
     await expect(runMeta({ ...baseInput, markdown: '   ' }, depsWith({}))).rejects.toMatchObject({
       code: 'validation_error',
     });
+  });
+
+  it('задаёт явный потолок выхода', async () => {
+    const llm = stubLlm(() => ({ object: { headline: 'Как выбрать кофемолку' } }));
+    await runMeta(baseInput, { ...depsWith({}), llm });
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(LLM_MAX_OUTPUT_TOKENS.meta);
+  });
+
+  it('вход `maxTokens` важнее константы', async () => {
+    const llm = stubLlm(() => ({ object: { headline: 'Как выбрать кофемолку' } }));
+    await runMeta({ ...baseInput, maxTokens: 700 }, { ...depsWith({}), llm });
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(700);
   });
 
   it('slug всегда из алфавита SLUG_PATTERN, иначе заглушка', () => {

@@ -12,7 +12,7 @@ import { collectCandidates } from './collect';
 import { generateIdeas } from './generateIdeas';
 import { normalizePhrase, phraseWordCount } from './normalize';
 import { scorePriority } from './scoring';
-import { AppError } from '@seobot/shared';
+import { AppError, IDEATION_TOKENS_PER_IDEA, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import type { IdeationContext, IdeationDeps } from './types';
 
 // ── Фикстуры ────────────────────────────────────────────────────────────────
@@ -287,5 +287,26 @@ describe('generateIdeas', () => {
     const d = deps(() => ({ object: { ideas } }));
     const out = await generateIdeas(ctx(), d);
     expect(out).toHaveLength(25);
+  });
+
+  it('запрашивает идеи с явным потолком выхода', async () => {
+    const ideas: LlmIdea[] = Array.from({ length: 25 }, () => idea());
+    const d = deps(() => ({ object: { ideas } }));
+    const llm = d.llm as ReturnType<typeof stubLlm>;
+
+    await generateIdeas(ctx(), d);
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(LLM_MAX_OUTPUT_TOKENS.ideation);
+  });
+
+  it('потолок выхода растёт вместе с `count`', async () => {
+    const ideas: LlmIdea[] = Array.from({ length: 30 }, () => idea());
+    const d = deps(() => ({ object: { ideas } }));
+    const llm = d.llm as ReturnType<typeof stubLlm>;
+
+    await generateIdeas(ctx({ count: 30 }), d);
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(30 * IDEATION_TOKENS_PER_IDEA);
+    expect(llm.structuredCalls[0]?.maxTokens).toBeGreaterThan(LLM_MAX_OUTPUT_TOKENS.ideation);
   });
 });

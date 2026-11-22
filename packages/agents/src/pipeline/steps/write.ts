@@ -10,9 +10,13 @@
  * - проверяется, что план выдержан: если пропало больше половины разделов,
  *   шаг считается неудачным — такую статью нечем править, её надо переписать;
  * - считается число слов: оно входит в артефакт и в `readingTime` на шаге `meta`.
+ *
+ * Потолок длины ответа (`max_tokens`) задаём явно — `LLM_MAX_OUTPUT_TOKENS.write`:
+ * без него шлюз ограничивает ответ своим значением по умолчанию, статья приходит
+ * обрывком, и шаг падает на проверке схемы вместо того чтобы написать статью.
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import {
   writeArtifactSchema,
   type OutlineArtifact,
@@ -34,6 +38,8 @@ export interface WriteInput {
   readonly brandSummary: string;
   readonly model?: ModelAlias;
   readonly temperature?: number;
+  /** Потолок длины ответа: по умолчанию `LLM_MAX_OUTPUT_TOKENS.write`. */
+  readonly maxTokens?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -102,6 +108,7 @@ export async function runWrite(
     system: prompt.system,
     model: input.model ?? STEP_DEFAULT_MODEL.write,
     temperature: input.temperature ?? 0.7,
+    maxTokens: input.maxTokens ?? LLM_MAX_OUTPUT_TOKENS.write,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
 

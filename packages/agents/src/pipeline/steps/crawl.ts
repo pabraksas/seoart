@@ -19,7 +19,7 @@
  * собирается из title/description страниц: без него генерация вставать не должна.
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import { parseSitemap } from '../../serp';
 import { crawlArtifactSchema, type CrawlArtifact, type CrawledPage } from '../artifacts';
 import { pagePath, pageSummary, parseHtmlPage, pathDepth } from '../htmlExtract';
@@ -69,6 +69,8 @@ export interface CrawlInput {
   /** Сколько дочерних sitemap читать в индексе. */
   readonly maxSitemapFiles?: number;
   readonly model?: ModelAlias;
+  /** Потолок длины ответа профиля бренда: по умолчанию `LLM_MAX_OUTPUT_TOKENS.crawl`. */
+  readonly maxTokens?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -213,6 +215,7 @@ async function summarizeBrand(
       system: prompt.system,
       model: input.model ?? STEP_DEFAULT_MODEL.crawl,
       temperature: 0.2,
+      maxTokens: input.maxTokens ?? LLM_MAX_OUTPUT_TOKENS.crawl,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     const text = collapseInline(answer.text);

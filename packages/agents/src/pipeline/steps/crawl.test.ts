@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { AppError } from '@seobot/shared';
+import { AppError, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import { runCrawl } from './crawl';
 import { stubDns, stubFetch, stubLlm } from '../testSupport';
 import type { PipelineDeps } from '../types';
@@ -80,6 +80,30 @@ describe('runCrawl', () => {
     expect(home?.description).toContain('жернова');
     expect(home?.summary).toContain('Мы делаем жерновые кофемолки');
     expect(result.artifact.pages.map((page) => page.isKey)).toEqual([true, true, false]);
+  });
+
+  it('профиль бренда запрашивается с явным потолком выхода', async () => {
+    const fetchImpl = stubFetch([
+      { url: `${SITE}/sitemap.xml`, body: SITEMAP },
+      { url: `${SITE}/`, body: homePage() },
+    ]);
+    const llm = stubLlm(llmAnswer);
+
+    await runCrawl(baseInput, deps(fetchImpl, llm));
+
+    expect(llm.textCalls[0]?.maxTokens).toBe(LLM_MAX_OUTPUT_TOKENS.crawl);
+  });
+
+  it('вход `maxTokens` важнее константы', async () => {
+    const fetchImpl = stubFetch([
+      { url: `${SITE}/sitemap.xml`, body: SITEMAP },
+      { url: `${SITE}/`, body: homePage() },
+    ]);
+    const llm = stubLlm(llmAnswer);
+
+    await runCrawl({ ...baseInput, maxTokens: 600 }, deps(fetchImpl, llm));
+
+    expect(llm.textCalls[0]?.maxTokens).toBe(600);
   });
 
   it('ограничивает число страниц и не ходит на чужие домены', async () => {

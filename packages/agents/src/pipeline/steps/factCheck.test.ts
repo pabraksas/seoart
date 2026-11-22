@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import { FACT_CHECK_MIN_KEEP_RATIO, keepKnownCitations, runFactCheck, rawFactCheckSchema } from './factCheck';
 import { stubLlm } from '../testSupport';
 import type { ResearchSource } from '../artifacts';
@@ -94,5 +95,25 @@ describe('runFactCheck', () => {
   it('схема ответа допускает отсутствие цитат и исправлений', () => {
     expect(rawFactCheckSchema.parse({ markdown: ARTICLE })).toEqual({ markdown: ARTICLE });
     expect(FACT_CHECK_MIN_KEEP_RATIO).toBe(0.5);
+  });
+
+  it('задаёт явный потолок выхода: статью возвращают целиком, а не обрывком', async () => {
+    const llm = stubLlm(() => ({ object: { markdown: ARTICLE } }));
+    await runFactCheck(
+      { language: 'ru', markdown: ARTICLE, sources: SOURCES },
+      { ...depsWith({}), llm },
+    );
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(LLM_MAX_OUTPUT_TOKENS['fact-check']);
+  });
+
+  it('вход `maxTokens` важнее константы', async () => {
+    const llm = stubLlm(() => ({ object: { markdown: ARTICLE } }));
+    await runFactCheck(
+      { language: 'ru', markdown: ARTICLE, sources: SOURCES, maxTokens: 2000 },
+      { ...depsWith({}), llm },
+    );
+
+    expect(llm.structuredCalls[0]?.maxTokens).toBe(2000);
   });
 });

@@ -16,7 +16,7 @@
  * и сам решает, что вставлять в `keywords` и `ideas`.
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, IDEATION_TOKENS_PER_IDEA, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import { collectCandidates, assertNonEmpty, type RawCandidate } from './collect';
 import { buildIdeationPrompt, IDEATION_PROMPT_VERSION } from './prompt';
 import { assertIdeaCount, llmIdeasSchema } from './responseSchema';
@@ -72,7 +72,13 @@ export async function generateIdeas(
   // 2. Приоритеты: детерминированная функция, доступна для теста.
   const ranked = rank(rawCandidates, ctx.language);
 
-  // 3. Промпт и один вызов модели.
+  // 3. Промпт и один вызов модели. Потолок выхода — явно: на 25 идей это
+  //    `LLM_MAX_OUTPUT_TOKENS.ideation`, больше идей — пропорционально выше,
+  //    иначе шлюз оборвёт JSON посередине списка.
+  const maxTokens = Math.max(
+    LLM_MAX_OUTPUT_TOKENS.ideation,
+    count * IDEATION_TOKENS_PER_IDEA,
+  );
   const prompt = buildIdeationPrompt(ctx, ranked.map((r) => r.candidate), count);
   const result = await deps.llm.generateStructured(
     {
@@ -80,6 +86,7 @@ export async function generateIdeas(
       system: prompt.system,
       model: 'fast',
       temperature: 0.2,
+      maxTokens,
     },
     llmIdeasSchema,
   );

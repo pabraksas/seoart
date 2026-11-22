@@ -14,7 +14,7 @@
  * добавлены только наши (см. `../markdownToHtml`).
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import { slugify } from '../../storage';
 import { metaArtifactSchema, type MetaArtifact } from '../artifacts';
 import { buildMetaPrompt } from '../prompts';
@@ -40,6 +40,8 @@ export interface MetaInput {
   readonly brandName: string;
   readonly model?: ModelAlias;
   readonly wordsPerMinute?: number;
+  /** Потолок длины ответа: по умолчанию `LLM_MAX_OUTPUT_TOKENS.meta`. */
+  readonly maxTokens?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -101,6 +103,7 @@ export async function runMeta(
         system: prompt.system,
         model: input.model ?? STEP_DEFAULT_MODEL.meta,
         temperature: 0.3,
+        maxTokens: input.maxTokens ?? LLM_MAX_OUTPUT_TOKENS.meta,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       },
       rawMetaSchema,

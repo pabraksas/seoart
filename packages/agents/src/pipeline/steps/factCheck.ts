@@ -10,9 +10,13 @@
  * 2. **Текст не должен исчезнуть.** Если после «правки» осталось меньше половины
  *    слов, статья не проверена, а съедена — это ошибка шага, а не результат.
  * 3. **Формат остаётся markdown'ом** (см. `normalizeArticleMarkdown`).
+ *
+ * Потолок длины ответа задаём явно (`LLM_MAX_OUTPUT_TOKENS['fact-check']`):
+ * модель возвращает статью целиком, ограничения шлюза «по умолчанию» на такой
+ * ответ не хватает — правленый текст обрывался и шаг падал на проверке схемы.
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, LLM_MAX_OUTPUT_TOKENS } from '@seobot/shared';
 import {
   factCheckArtifactSchema,
   type Citation,
@@ -34,6 +38,8 @@ export interface FactCheckInput {
   readonly markdown: string;
   readonly sources: readonly ResearchSource[];
   readonly model?: ModelAlias;
+  /** Потолок длины ответа: по умолчанию `LLM_MAX_OUTPUT_TOKENS['fact-check']`. */
+  readonly maxTokens?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -95,6 +101,7 @@ export async function runFactCheck(
       system: prompt.system,
       model: input.model ?? STEP_DEFAULT_MODEL['fact-check'],
       temperature: 0.2,
+      maxTokens: input.maxTokens ?? LLM_MAX_OUTPUT_TOKENS['fact-check'],
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     },
     rawFactCheckSchema,
