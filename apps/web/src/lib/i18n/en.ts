@@ -201,6 +201,42 @@ export const en = {
      * в URL мы никогда не пишем человеческий текст, поэтому и показать умеем
      * только то, что могли отправить.
      */
+    projects: {
+      heading: 'Your sites',
+      addCta: 'Add site',
+      empty: 'No sites yet. Add the first one — the agent will study it and start a content plan.',
+      nameLabel: 'Name',
+      urlLabel: 'URL',
+      statusLabel: 'Status',
+      status: {
+        new: 'New',
+        ready: 'Ready',
+        paused: 'Paused',
+        error: 'Error',
+      },
+      formHeading: 'Add a site',
+      formLead: 'The agent crawls this address, learns what the site offers and drafts a content plan.',
+      formNameLabel: 'Name',
+      formNameHint: 'A short name you will see in the list, 3 to 80 characters.',
+      formUrlLabel: 'Site URL',
+      formUrlHint: 'Public http(s) address, for example https://example.com.',
+      formLanguageLabel: 'Content language',
+      language: {
+        en: 'English',
+        ru: 'Russian',
+      },
+      formSubmit: 'Add site',
+      formErrorGeneric: 'We could not add the site. Check the fields and try again.',
+      formSuccess: 'Site added. You are being taken to the dashboard.',
+      errors: {
+        name: 'The name must be 3 to 80 characters.',
+        url_empty: 'Enter the site address.',
+        url_invalid: 'This is not a public http(s) address. Use something like https://example.com — no login or password inside.',
+        language: 'Choose English or Russian.',
+        duplicate: 'You already have a site with this URL. Remove it from the list or add a different one.',
+      },
+    },
+
     errors: {
       validation_error: 'Some details are missing or incorrect. Check the fields and try again.',
       unauthorized: 'That email and password combination did not work.',
