@@ -1,0 +1,323 @@
+import { AppError, isAppError } from '@seobot/shared';
+import { describe, expect, it } from 'vitest';
+
+import {
+  buildRequestBody,
+  createOpenRouterProvider,
+  extractJsonObject,
+  parseCompletionResponse,
+  resolveModelName,
+  type LlmFetch,
+  type LlmFetchInit,
+} from './openrouter';
+
+/** Ответ-заглушка: статус и текст. */
+interface StubResult {
+  readonly status?: number;
+  readonly body: string;
+}
+
+/**
+ * Подменяемая сеть: помнит, куда и с чем сходили. Возвращает результаты по
+ * порядку, последний — повторяющимся, чтобы не настраивать лишнее в каждом тесте.
+ */
+function makeFetchStub(results: StubResult[]) {
+  const calls: { url: string; init: LlmFetchInit }[] = [];
+  const fetchImpl: LlmFetch = async (url, init) => {
+    const result = results[calls.length] ?? results[results.length - 1];
+    if (result === undefined) {
+      throw new Error('в заглушке закончились ответы');
+    }
+    calls.push({ url, init });
+    return {
+      ok: (result.status ?? 200) < 400,
+      status: result.status ?? 200,
+      text: async () => result.body,
+    };
+  };
+  return { fetchImpl, calls };
+}
+
+/** Ответ OpenRouter с ненулевым usage. */
+const completionBody = (content: string, prompt = 1000, completion = 500): string =>
+  JSON.stringify({
+    id: 'gen-1',
+    model: 'openai/gpt-5-mini',
+    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: prompt, completion_tokens: completion },
+  });
+
+const baseOptions = {
+  apiKey: 'sk-or-test',
+  baseUrl: 'https://openrouter.ai/api/v1',
+  strongModel: 'anthropic/claude-sonnet-4.5',
+  fastModel: 'google/gemini-2.5-flash',
+};
+
+describe('resolveModelName', () => {
+  it('полный id модели отдаёт как есть', () => {
+    expect(resolveModelName('meta-llama/llama-3.3-70b-instruct', {})).toBe(
+      'meta-llama/llama-3.3-70b-instruct',
+    );
+  });
+
+  it('без модели берёт сильную, алиас fast — дешёвую', () => {
+    const choices = { strong: 'strong/model', fast: 'fast/model' };
+    expect(resolveModelName(undefined, choices)).toBe('strong/model');
+    expect(resolveModelName('fast', choices)).toBe('fast/model');
+    expect(resolveModelName('strong', choices)).toBe('strong/model');
+  });
+
+  it('пустой alias в окружении — ошибка с именем нужной переменной', () => {
+    expect(() => resolveModelName('fast', {})).toThrowError(/Модель не задана/);
+    try {
+      resolveModelName(undefined, {});
+    } catch (error) {
+      expect(isAppError(error)).toBe(true);
+      expect((error as AppError).code).toBe('validation_error');
+      expect((error as AppError).details).toEqual({ requested: null, needEnv: 'OPENROUTER_MODEL_STRONG' });
+    }
+  });
+});
+
+describe('buildRequestBody', () => {
+  it('кладёт system и prompt в сообщения, добавляет usage.include', () => {
+    const body = buildRequestBody({ prompt: 'Напиши абзац', system: 'Ты редактор' }, 'test/model');
+
+    expect(body.model).toBe('test/model');
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'Ты редактор' },
+      { role: 'user', content: 'Напиши абзац' },
+    ]);
+    expect(body.usage).toEqual({ include: true });
+    expect(body.response_format).toBeUndefined();
+  });
+
+  it('пустую system выбрасывает, а temperature и maxTokens передаёт в snake_case', () => {
+    const body = buildRequestBody(
+      { prompt: 'текст', system: '   ', temperature: 0.2, maxTokens: 900 },
+      'test/model',
+    );
+
+    expect(body.messages).toEqual([{ role: 'user', content: 'текст' }]);
+    expect(body.temperature).toBe(0.2);
+    expect(body.max_tokens).toBe(900);
+  });
+
+  it('jsonMode включает response_format — иначе модель оборачивает JSON в прозу', () => {
+    expect(buildRequestBody({ prompt: 'текст' }, 'test/model', { jsonMode: true }).response_format).toEqual(
+      { type: 'json_object' },
+    );
+  });
+
+  it('кривые параметры не уходят в сеть', () => {
+    expect(() => buildRequestBody({ prompt: '  ' }, 'test/model')).toThrowError(/пустым/);
+    expect(() => buildRequestBody({ prompt: 'текст', temperature: 2.5 }, 'test/model')).toThrowError(
+      /temperature/,
+    );
+    expect(() => buildRequestBody({ prompt: 'текст', maxTokens: 0 }, 'test/model')).toThrowError(
+      /maxTokens/,
+    );
+  });
+});
+
+describe('parseCompletionResponse', () => {
+  it('достаёт текст, модель роутера и считает стоимость по таблице', () => {
+    const parsed = parseCompletionResponse(completionBody('Привет', 1_000_000, 1_000_000), {
+      model: 'запрошенная/модель',
+      table: { 'openai/gpt-5-mini': { prompt: 0.25, completion: 2 } },
+    });
+
+    expect(parsed.text).toBe('Привет');
+    expect(parsed.model).toBe('openai/gpt-5-mini');
+    expect(parsed.usage).toEqual({
+      promptTokens: 1_000_000,
+      completionTokens: 1_000_000,
+      costUsd: 2.25,
+    });
+  });
+
+  it('без usage считает нули: нулевая строка в llm_calls заметнее, чем падение шага', () => {
+    const body = JSON.stringify({
+      model: 'm',
+      choices: [{ message: { role: 'assistant', content: 'ok' } }],
+    });
+    const parsed = parseCompletionResponse(body, { model: 'm' });
+
+    expect(parsed.usage).toEqual({ promptTokens: 0, completionTokens: 0, costUsd: 0 });
+  });
+
+  it('ошибку провайдера и битый JSON превращает в AppError', () => {
+    expect(() => parseCompletionResponse('не JSON вообще', { model: 'm' })).toThrowError(/не JSON/);
+    expect(() =>
+      parseCompletionResponse(JSON.stringify({ error: { message: 'quota' } }), { model: 'm' }),
+    ).toThrowError(/отклонил запрос/);
+    expect(() => parseCompletionResponse(JSON.stringify({ model: 'm', choices: [] }), { model: 'm' })).toThrowError(
+      /пустой список/,
+    );
+    expect(() =>
+      parseCompletionResponse(JSON.stringify({ model: 'm', choices: [{ message: {} }] }), { model: 'm' }),
+    ).toThrowError(/без текста/);
+  });
+});
+
+describe('extractJsonObject', () => {
+  it('раскрывает ```json-блок и режет текст вокруг него', () => {
+    expect(extractJsonObject('Вот ответ:\n```json\n{"a":1}\n```\nГотово')).toEqual({ a: 1 });
+    expect(extractJsonObject('предисловие {"a":[1,2]} послесловие')).toEqual({ a: [1, 2] });
+  });
+
+  it('если JSON отсутствует или битый — ошибка провайдера', () => {
+    expect(() => extractJsonObject('никакого объекта')).toThrowError(/не JSON/);
+    expect(() => extractJsonObject('{ "a": ')).toThrowError(/не JSON/);
+  });
+});
+
+describe('createOpenRouterProvider.generate', () => {
+  it('отправляет Bearer-ключ на chat/completions и возвращает текст с usage', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ body: completionBody('Готово', 1200, 300) }]);
+    const provider = createOpenRouterProvider({ ...baseOptions, fetchImpl });
+
+    const result = await provider.generate({ prompt: 'Текст', system: 'Система' });
+
+    expect(calls).toHaveLength(1);
+    const call = calls[0];
+    expect(call?.url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(call?.init.method).toBe('POST');
+    expect(call?.init.headers.authorization).toBe('Bearer sk-or-test');
+    expect(call?.init.headers['content-type']).toBe('application/json');
+    expect(JSON.parse(String(call?.init.body)).messages).toHaveLength(2);
+    expect(result).toEqual({
+      model: 'openai/gpt-5-mini',
+      text: 'Готово',
+      usage: expect.objectContaining({ promptTokens: 1200, completionTokens: 300 }),
+    });
+  });
+
+  it('хвостовой слэш в baseUrl не рождает двойной слэш в URL', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ body: completionBody('ok') }]);
+    await createOpenRouterProvider({
+      ...baseOptions,
+      baseUrl: 'https://proxy.internal/v1/',
+      fetchImpl,
+    }).generate({ prompt: 'текст' });
+
+    expect(calls[0]?.url).toBe('https://proxy.internal/v1/chat/completions');
+  });
+
+  it('алиас fast уходит в тело запроса той моделью, что в окружении', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ body: completionBody('ok') }]);
+    await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+      model: 'fast',
+    });
+
+    expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({ model: 'google/gemini-2.5-flash' });
+  });
+
+  it('без ключа не ходит в сеть и падает внутренней ошибкой', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ body: '{}' }]);
+    const provider = createOpenRouterProvider({ ...baseOptions, apiKey: '', fetchImpl });
+
+    await expect(provider.generate({ prompt: 'текст' })).rejects.toMatchObject({
+      code: 'internal_error',
+    });
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('ошибки сети и HTTP', () => {
+  /** Спрашиваем и возвращаем ошибку — чтобы проверить и код, и сериализацию. */
+  async function errorOf(fetchImpl: LlmFetch): Promise<AppError> {
+    const provider = createOpenRouterProvider({ ...baseOptions, fetchImpl });
+    try {
+      await provider.generate({ prompt: 'текст' });
+    } catch (error) {
+      if (isAppError(error)) {
+        return error;
+      }
+      throw error;
+    }
+    throw new Error('ожидалась ошибка, а вернулся ответ');
+  }
+
+  const throwing = (message: string): LlmFetch => async () => {
+    throw new Error(message);
+  };
+
+  it('429 → rate_limited, 401 → unauthorized, 500 → external_service_error', async () => {
+    expect((await errorOf(makeFetchStub([{ status: 429, body: 'slow down' }]).fetchImpl)).code).toBe(
+      'rate_limited',
+    );
+    expect((await errorOf(makeFetchStub([{ status: 401, body: 'invalid key' }]).fetchImpl)).code).toBe(
+      'unauthorized',
+    );
+    expect((await errorOf(makeFetchStub([{ status: 503, body: 'upstream' }]).fetchImpl)).code).toBe(
+      'external_service_error',
+    );
+  });
+
+  it('обрыв соединения — тоже external_service_error', async () => {
+    const error = await errorOf(throwing('socket hang up'));
+
+    expect(error.code).toBe('external_service_error');
+    expect(error.message).toBe('OpenRouter недоступен');
+  });
+
+  it('ни ключ, ни тело чужого ответа не попадают в то, что уходит клиенту', async () => {
+    const error = await errorOf(makeFetchStub([{ status: 500, body: 'internal: sk-or-secret-body' }]).fetchImpl);
+
+    expect(error.message).not.toContain('sk-or');
+    expect(error.message).not.toContain('secret');
+    expect(JSON.stringify(error.toJSON())).not.toContain('sk-or');
+    expect(JSON.stringify(error.toJSON())).not.toContain('secret-body');
+    expect(JSON.stringify(error)).not.toContain('Bearer');
+  });
+});
+
+describe('generateStructured', () => {
+  const schema = {
+    parse: (data: unknown): { title: string } => {
+      if (typeof data === 'object' && data !== null && 'title' in data && typeof data.title === 'string') {
+        return { title: data.title };
+      }
+      throw new Error('schema: title обязателен');
+    },
+  };
+
+  it('проверяет отвёрнутый JSON схемой и возвращает объект вместе с usage', async () => {
+    const text = '```json\n{"title":"Как выбрать кофемолку"}\n```';
+    const { fetchImpl } = makeFetchStub([{ body: completionBody(text) }]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generateStructured(
+      { prompt: 'заголовок' },
+      schema,
+    );
+
+    expect(result.object).toEqual({ title: 'Как выбрать кофемолку' });
+    expect(result.text).toBe(text);
+    expect(result.usage.promptTokens).toBe(1000);
+  });
+
+  it('JSON не по схеме — external_service_error, текст схемы остаётся в cause', async () => {
+    const { fetchImpl } = makeFetchStub([{ body: completionBody('{"wrong":1}') }]);
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generateStructured(
+        { prompt: 'заголовок' },
+        schema,
+      ),
+    ).rejects.toMatchObject({ code: 'external_service_error' });
+  });
+
+  it('structured запрашивает json_object у провайдера', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ body: completionBody('{"title":"t"}') }]);
+
+    await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generateStructured(
+      { prompt: 'заголовок' },
+      schema,
+    );
+
+    expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({ response_format: { type: 'json_object' } });
+  });
+});

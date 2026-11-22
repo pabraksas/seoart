@@ -83,4 +83,54 @@ describe('parseEnv', () => {
     expect(message).toContain('REDIS_URL:');
     expect(message).toContain('.env.example');
   });
+
+  it('ключи провайдеров опциональны, а базы URL и хранилища имеют defaults', () => {
+    const env = parseEnv(validEnv());
+
+    expect(env.OPENROUTER_API_KEY).toBeUndefined();
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.OPENROUTER_MODEL_STRONG).toBeUndefined();
+    expect(env.OPENROUTER_MODEL_FAST).toBeUndefined();
+    expect(env.OPENAI_IMAGE_MODEL).toBeUndefined();
+    expect(env.OPENROUTER_BASE_URL).toBe('https://openrouter.ai/api/v1');
+    expect(env.STORAGE_DIR).toBe('/app/.storage');
+  });
+
+  it('пустая строка в ключе провайдера — «не задано», а не пустой ключ', () => {
+    const env = parseEnv({
+      ...validEnv(),
+      OPENROUTER_API_KEY: '',
+      OPENAI_API_KEY: '   ',
+      STORAGE_DIR: '',
+      OPENROUTER_BASE_URL: '',
+    });
+
+    expect(env.OPENROUTER_API_KEY).toBeUndefined();
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.STORAGE_DIR).toBe('/app/.storage');
+    expect(env.OPENROUTER_BASE_URL).toBe('https://openrouter.ai/api/v1');
+  });
+
+  it('значения провайдеров попадают в окружение как есть', () => {
+    const env = parseEnv({
+      ...validEnv(),
+      OPENROUTER_API_KEY: 'sk-or-v1-test',
+      OPENROUTER_BASE_URL: 'https://proxy.internal/v1',
+      OPENROUTER_MODEL_STRONG: 'anthropic/claude-sonnet-4.5',
+      OPENROUTER_MODEL_FAST: 'google/gemini-2.5-flash',
+      OPENAI_API_KEY: 'sk-test',
+      OPENAI_IMAGE_MODEL: 'gpt-image-1',
+      STORAGE_DIR: '/var/data/storage',
+    });
+
+    expect(env.OPENROUTER_BASE_URL).toBe('https://proxy.internal/v1');
+    expect(env.OPENROUTER_MODEL_FAST).toBe('google/gemini-2.5-flash');
+    expect(env.STORAGE_DIR).toBe('/var/data/storage');
+  });
+
+  it('кривой URL шлюза не проходит проверку', () => {
+    expect(envError({ ...validEnv(), OPENROUTER_BASE_URL: 'openrouter.ai' })).toContain(
+      'OPENROUTER_BASE_URL: ожидался URL',
+    );
+  });
 });

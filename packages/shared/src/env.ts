@@ -55,6 +55,45 @@ const envSchema = z.object({
     error: 'нужно не менее 32 символов, сгенерировать: openssl rand -hex 32',
   }),
   WEB_PORT: portFromEnv(3000),
+
+  // --- Языковые модели через OpenRouter ---
+  /**
+   * Ключи провайдеров — `.optional()`: тесты и dev-контейнер должны
+   * запускаться без них. Проверка «ключ задан» живёт в самом провайдере
+   * (`@seobot/agents`, llm/images), где реально уходит запрос: там ошибка
+   * типизирована `AppError` и попадает в журнал Run, а не роняет старт.
+   */
+  OPENROUTER_API_KEY: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  /** Шлюз OpenRouter; для тестов и прокси можно указать свой. */
+  OPENROUTER_BASE_URL: z.preprocess(
+    emptyToUndefined,
+    z
+      .url({ error: 'ожидался URL, например https://openrouter.ai/api/v1' })
+      .default('https://openrouter.ai/api/v1'),
+  ),
+  /** Модель для «сильных» шагов (write, fact-check). Значение — id OpenRouter. */
+  OPENROUTER_MODEL_STRONG: z.preprocess(emptyToUndefined, z.string().optional()),
+  /** Модель для «дешёвых» шагов (crawl, research, meta, internal-links). */
+  OPENROUTER_MODEL_FAST: z.preprocess(emptyToUndefined, z.string().optional()),
+
+  // --- Генерация изображений (обложки) ---
+  OPENAI_API_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
+  /** Модель Images API; не задана — провайдер берёт свою DEFAULT_IMAGE_MODEL. */
+  OPENAI_IMAGE_MODEL: z.preprocess(emptyToUndefined, z.string().optional()),
+
+  // --- Хранилище файлов (обложки, загрузки) ---
+  /**
+   * Каталог внутри контейнера. `.env` его не создаёт и в git он не попадает:
+   * для дев-машины лучше завести на него volume, иначе файлы лягут в bind-mount
+   * репозитория. Значение absolute, чтобы путь не зависел от cwd процесса.
+   */
+  STORAGE_DIR: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .min(1, { error: 'ожидался путь, например /app/.storage' })
+      .default('/app/.storage'),
+  ),
 });
 
 /** Валидированный набор переменных окружения. */
