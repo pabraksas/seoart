@@ -11,5 +11,6 @@
 export * from './images';
 export * from './llm';
 export * from './mail';
+export * from './pipeline';
 export * from './serp';
 export * from './storage';
