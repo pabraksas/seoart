@@ -245,6 +245,39 @@ export const en = {
     },
 
     /**
+     * Страница настроек: управление ключами публичного API.
+     */
+    keys: {
+      heading: 'API keys',
+      lead: 'Use these keys to call /api/v1/articles. Each key is shown in full only once — at creation. After that you will only see its prefix.',
+      empty: 'No API keys yet. Create the first one to connect your site to the public API.',
+      nameLabel: 'Name',
+      prefixLabel: 'Prefix',
+      lastUsedLabel: 'Last used',
+      statusLabel: 'Status',
+      status: {
+        active: 'Active',
+        revoked: 'Revoked',
+      },
+      neverUsed: 'Never',
+      createHeading: 'Create a key',
+      createLead: 'Give the key a name you will recognize in the list. 3 to 60 characters.',
+      createNameLabel: 'Name',
+      createNameHint: '3 to 60 characters.',
+      createSubmit: 'Create key',
+      createdHeading: 'Your new key',
+      createdWarning: 'Copy it now. This is the only time the full key is shown — after this page reloads you will only see its prefix.',
+      createdKeyLabel: 'Key',
+      checkButton: 'Check connection',
+      checkBusy: 'Checking…',
+      checkOkPrefix: 'Connection works, visible articles:',
+      checkBadPrefix: 'Check failed:',
+      revokeCta: 'Revoke',
+      revokeConfirm: 'Revoke this key? Calls to the public API with it will stop working.',
+      errorName: 'The name must be 3 to 60 characters.',
+    },
+
+    /**
      * Подпись ошибки под кодом из `?error=`. Список замкнутый (APP_ERROR_CODES):
      * в URL мы никогда не пишем человеческий текст, поэтому и показать умеем
      * только то, что могли отправить.

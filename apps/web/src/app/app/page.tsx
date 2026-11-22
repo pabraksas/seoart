@@ -106,6 +106,10 @@ export default async function AppPage() {
           </button>
         </form>
 
+        <Link href="/app/settings" className="text-sm text-neutral-500 underline">
+          {dictionary.auth.keys.heading}
+        </Link>
+
         <Link href="/admin" className="text-sm text-neutral-500 underline">
           {dictionary.auth.app.adminLabel}
         </Link>
