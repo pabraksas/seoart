@@ -24,6 +24,9 @@ x-app: &app
     - nm_auth:/app/packages/auth/node_modules
     - pnpm_store:/pnpm-store
     - next_cache:/app/apps/web/.next
+    # Обложки статей живут в volume, а не в bind-mount репозитория:
+    # иначе файлы появлялись бы на хосте внутри рабочего дерева.
+    - storage:/app/.storage
   depends_on:
     postgres:
       condition: service_healthy
@@ -98,3 +101,4 @@ volumes:
   nm_agents:
   nm_auth:
   next_cache:
+  storage:
