@@ -19,10 +19,20 @@ export const instant = false;
  * Страница закрывает две проверки: путь внутрь — только по живой сессии
  * (`requireActor`), и список читается из БД в рамках аккаунта.
  */
-export default async function AppPage() {
+export default async function AppPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const actor = await requireActor();
   const dictionary = await getDictionary();
   const copy = dictionary.auth.projects;
+
+  // «Generate now» на чужом/несуществующем проекте ведёт сюда с
+  // ?error=project_not_found — показываем тот же баннер, что и страница проекта.
+  const query = await searchParams;
+  const error = Array.isArray(query.error) ? query.error[0] : query.error;
+  const projectNotFound = error === 'project_not_found';
 
   const rows: Array<{ id: string; name: string; url: string; status: string }> = await getDb().$client`
     SELECT id, name, url, status
@@ -33,6 +43,15 @@ export default async function AppPage() {
 
   return (
     <div className="space-y-8">
+      {projectNotFound ? (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-200 bg-amber-50 p-4"
+        >
+          <p className="text-sm text-neutral-800">{dictionary.auth.project.banners.projectNotFound}</p>
+        </div>
+      ) : null}
+
       <section className="space-y-3">
         <h1 className="text-3xl font-semibold tracking-tight">{dictionary.auth.app.heading}</h1>
         <p className="max-w-2xl text-neutral-600">{dictionary.auth.app.lead}</p>
