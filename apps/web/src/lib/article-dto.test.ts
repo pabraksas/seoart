@@ -105,6 +105,46 @@ describe('toArticleDto', () => {
   });
 });
 
+describe('toArticleDto: publishedAt (баг живого прогона)', () => {
+  it('Date из postgres.js → ISO-строка', () => {
+    const dto = toArticleDto(
+      article({ publishedAt: new Date('2026-11-23T08:30:00.000Z') }),
+      version(),
+    );
+    expect(dto.publishedAt).toBe('2026-11-23T08:30:00.000Z');
+  });
+
+  it('ISO-строка из postgres.js → та же ISO-строка, без двойного преобразования', () => {
+    const iso = '2026-11-23T08:30:00.000Z';
+    const dto = toArticleDto(article({ publishedAt: iso }), version());
+    expect(dto.publishedAt).toBe(iso);
+  });
+
+  it('невалидная строка → null, а не «Invalid Date»', () => {
+    const dto = toArticleDto(
+      article({ publishedAt: 'not-a-date' }),
+      version(),
+    );
+    expect(dto.publishedAt).toBeNull();
+  });
+
+  it('null → null', () => {
+    const dto = toArticleDto(article({ publishedAt: null }), version());
+    expect(dto.publishedAt).toBeNull();
+  });
+
+  it('полный DTO со статусом published: markdown/html версии не теряются', () => {
+    const dto = toArticleDto(
+      article({ status: 'published', publishedAt: '2026-11-23T08:30:00.000Z' }),
+      version({ html: '<h1>Длинный текст</h1>', markdown: '## Длинный текст' }),
+    );
+    expect(dto.published).toBe(true);
+    expect(dto.html).toBe('<h1>Длинный текст</h1>');
+    expect(dto.markdown).toBe('## Длинный текст');
+    expect(dto.publishedAt).toBe('2026-11-23T08:30:00.000Z');
+  });
+});
+
 describe('mapArticleWithVersion', () => {
   it('строка списка с версией даёт статью и полную версию (html, markdown, метаданные)', () => {
     const { article: art, version: ver } = mapArticleWithVersion(listRow());

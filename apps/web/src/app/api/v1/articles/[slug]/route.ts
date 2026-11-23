@@ -19,7 +19,7 @@ const VISIBLE_STATUSES = ['ready', 'published'] as const;
 
 export async function GET(
   request: NextRequest,
-  params: Promise<{ slug: string }>,
+  context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const key = request.headers.get('x-api-key');
   if (!key) {
@@ -31,7 +31,7 @@ export async function GET(
     return Response.json({ error: 'invalid_api_key' }, { status: 401 });
   }
 
-  const { slug } = await params;
+  const { slug } = await context.params;
   const notFound = () =>
     Response.json({ error: 'article_not_found' }, { status: 404 });
 

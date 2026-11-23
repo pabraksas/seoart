@@ -17,7 +17,7 @@ export type ArticleRow = {
   title: string;
   status: 'planned' | 'generating' | 'review' | 'ready' | 'published' | 'failed';
   coverPath: string | null;
-  publishedAt: Date | null;
+  publishedAt: Date | string | null;
 };
 
 /** Строка таблицы `article_versions` (только поля, которые нужны API). */
@@ -166,6 +166,19 @@ export function mapArticleWithVersion(row: ArticleListDbRow): {
  * `published` — true только для статуса `published`; `ready` отдаём тоже
  * (раздел 10: `ready` или `published`), но публикуемой статью не считаем.
  */
+/**
+ * postgres.js отдаёт timestamptz то объектом Date, то ISO-строкой — зависит от
+ * того, как значение попало в базу (NOW() в SQL или параметр-строка из воркера).
+ * Клиенту нужен один формат, поэтому приводим оба вида к ISO.
+ */
+function toIsoString(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
 export function toArticleDto(
   article: ArticleRow,
   version: ArticleVersionRow | null,
@@ -189,6 +202,6 @@ export function toArticleDto(
     category: null,
     relatedPosts,
     published: article.status === 'published',
-    publishedAt: article.publishedAt ? article.publishedAt.toISOString() : null,
+    publishedAt: toIsoString(article.publishedAt),
   };
 }

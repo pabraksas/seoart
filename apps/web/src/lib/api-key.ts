@@ -54,7 +54,7 @@ export async function resolveApiKey(
   }
 
   await db.$client`
-    UPDATE api_keys SET last_used_at = ${new Date()} WHERE id = ${row.id}
+    UPDATE api_keys SET last_used_at = ${new Date().toISOString()} WHERE id = ${row.id}
   `;
 
   return row.account_id;
