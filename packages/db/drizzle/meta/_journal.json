@@ -8,6 +8,13 @@
       "when": 1795260885625,
       "tag": "0000_superb_gladiator",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795459850375,
+      "tag": "0001_narrow_pet_avengers",
+      "breakpoints": true
     }
   ]
 }

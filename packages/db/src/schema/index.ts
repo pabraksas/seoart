@@ -3,5 +3,8 @@ export * from './billing';
 export * from './accounts';
 export * from './projects';
 export * from './articles';
+export * from './taxonomy';
+export * from './linkhub';
+export * from './headlines';
 export * from './pipeline';
 export * from './keys';

@@ -25,6 +25,33 @@ export const keywordIntent = pgEnum('keyword_intent', [
   'navigational',
 ]);
 
+/** Откуда взялась категория таксономии. */
+export const taxonomySource = pgEnum('taxonomy_source', [
+  'manual',
+  'generated',
+]);
+
+/** Откуда взялась страница Link Hub. */
+export const linkHubSource = pgEnum('link_hub_source', [
+  'sitemap',
+  'gsc',
+  'manual',
+]);
+
+/** Откуда взят headline: вручную, из Headlines API или сгенерирован. */
+export const headlineSource = pgEnum('headline_source', [
+  'manual',
+  'api',
+  'generated',
+]);
+
+/** Судьба headline: в плане, использован, пропущен. */
+export const headlineStatus = pgEnum('headline_status', [
+  'planned',
+  'used',
+  'skipped',
+]);
+
 /** Откуда взялся ключевик. */
 export const keywordSource = pgEnum('keyword_source', [
   'ddg',

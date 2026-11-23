@@ -1,4 +1,5 @@
 import {
+  boolean,
   integer,
   jsonb,
   pgTable,
@@ -36,6 +37,14 @@ export const articles = pgTable(
     currentVersionId: uuid('current_version_id'),
     coverPath: text('cover_path'),
     publishedAt: timestamptz('published_at'),
+    /** Статья-новость: короткая, без глубокой генерации. */
+    isNews: boolean('is_news').notNull().default(false),
+    /** Ручная статья: создана человеком, без списания кредита. */
+    isManual: boolean('is_manual').notNull().default(false),
+    /** Причина отказа от статьи (decline) в режиме review. */
+    declineReason: text('decline_reason'),
+    /** Заголовок, назначенный клиентом вручную вместо сгенерированного. */
+    customHeadline: text('custom_headline'),
     error: text('error'),
     ...timestamps(),
   },
