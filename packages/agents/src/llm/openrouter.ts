@@ -15,7 +15,7 @@
  * поэтому ответы и ошибки проверяются без интернета и без ключа.
  */
 
-import { AppError, getEnv, isAppError, type Env } from '@seobot/shared';
+import { AppError, getEnv, isAppError, type AppErrorCode, type Env } from '@seobot/shared';
 import {
   DEFAULT_PRICING,
   estimateCostUsd,
@@ -34,6 +34,24 @@ export const DEFAULT_LLM_TIMEOUT_MS = 120_000;
  * упадёт с той же ошибкой.
  */
 const MAX_MODEL_ATTEMPTS = 3;
+
+/**
+ * Коды ошибок, при которых повтор на другой модели имеет смысл: проблема в
+ * этой модели или её пуле, а не в запросе.
+ *
+ * - `rate_limited` — HTTP 429, общий лимит бесплатного пула;
+ * - `external_service_error` — модель промолчала (пустой текст, пустой
+ *   `choices`, битый JSON), сеть оборвалась или сработал таймаут, провайдер
+ *   ответил 5xx.
+ *
+ * Остальные коды — `unauthorized` (401/403: ключ), `validation_error` (кривой
+ * запрос), `internal_error` (наш собственный сбой, включая недоукомплектованный
+ * провайдер) — с другой моделью дадут ровно то же самое.
+ */
+const RETRYABLE_LLM_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>([
+  'rate_limited',
+  'external_service_error',
+]);
 
 /** Алиасы моделей: шаг пайплайна просит «сильную» или «дешёвую», а не id. */
 export const MODEL_ALIASES = ['strong', 'fast'] as const;
@@ -137,7 +155,9 @@ export interface OpenRouterOptions {
   readonly strongModel?: string;
   readonly fastModel?: string;
   /**
-   * Запасные модели для 429 — по умолчанию OPENROUTER_MODEL_FALLBACKS.
+   * Запасные модели на случай отказа основной — по умолчанию
+   * OPENROUTER_MODEL_FALLBACKS. Повтор идёт при 429, пустом ответе модели,
+   * таймауте/сетевом сбое и 5xx (см. `RETRYABLE_LLM_CODES`).
    * Цепочка попыток: [запрошенная модель, ...запасные], но не больше
    * `MAX_MODEL_ATTEMPTS` вызовов всего.
    */
@@ -388,21 +408,52 @@ function mapHttpError(status: number, body: string): AppError {
 }
 
 /**
- * Повторять на запасных моделях имеет смысл только при 429: это общий лимит
- * пула, а не проблема запроса. Код `rate_limited` выше ставит ровно HTTP 429,
- * остальные ошибки (ключ, 5xx, сеть) остаются без переключения модели.
+ * Сетевой сбой запроса: таймаут, DNS, обрыв соединения — и при отправке, и при
+ * чтении тела ответа. Отменённый вызывающим кодом `signal` помечаем отдельно:
+ * по коду это то же семейство, но повторять снятую задачу нельзя (см.
+ * `isRetryable`), а в журнале строка читается как отмена, а не как отказ
+ * провайдера.
  */
-function isRateLimit(error: unknown): boolean {
-  return isAppError(error) && error.code === 'rate_limited';
+function unavailable(cause: unknown, signal: AbortSignal | undefined): AppError {
+  const reason = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
+  if (signal?.aborted === true) {
+    return new AppError('external_service_error', 'Запрос к OpenRouter отменён', {
+      details: { aborted: true },
+      cause: reason,
+    });
+  }
+  return new AppError('external_service_error', 'OpenRouter недоступен', { cause: reason });
 }
 
 /**
- * Переключение модели видно в журнале прогона: по какой модели уперлись
- * в лимит и на какую ушли. Ключа здесь нет и быть не может — только id моделей.
+ * Повторять запрос на запасной модели нужно не только на 429: за живым прогоном
+ * пустой ответ модели, таймаут и 5xx шлюза — тоже отказ конкретной модели, а не
+ * запроса. Отмену задачей очереди (снятый `signal` вызывающего кода) не
+ * повторяем: её причина не в модели, а в том, что результат больше не нужен.
+ *
+ * Наш внутренний таймаут (`AbortSignal.timeout`) приходит как `TimeoutError`
+ * без пользовательского `signal` — он различим и остаётся повторимым.
  */
-function logModelFallback(from: string, to: string, attempt: number): void {
+function isRetryable(error: unknown, signal: AbortSignal | undefined): boolean {
+  if (signal?.aborted === true) {
+    return false;
+  }
+  if (!isAppError(error)) {
+    return false;
+  }
+  return RETRYABLE_LLM_CODES.has(error.code);
+}
+
+/**
+ * Переключение модели видно в журнале прогона: какая модель подвела, по какой
+ * причине и на какую ушли. Формулировка нейтральная — отказ бывает 429, пустым
+ * ответом, таймаутом и 5xx. Ключа здесь нет и быть не может: текст берётся из
+ * `AppError.code`/`message`, тело чужого ответа живёт только в `cause`.
+ */
+function logModelFallback(from: string, to: string, attempt: number, error: unknown): void {
+  const reason = isAppError(error) ? `${error.code}: ${error.message}` : String(error);
   console.warn(
-    `[openrouter] 429 от ${from}, повтор на ${to} (вызов ${attempt + 1} из ${MAX_MODEL_ATTEMPTS})`,
+    `[openrouter] ${from} → ${to} (вызов ${attempt + 1} из ${MAX_MODEL_ATTEMPTS}): ${excerpt(reason)}`,
   );
 }
 
@@ -479,11 +530,20 @@ export function createOpenRouterProvider(options: OpenRouterOptions = {}): LlmPr
       });
     } catch (cause) {
       // Здесь живёт и таймаут, и DNS, и обрыв соединения. Текст причины — в cause.
-      const reason = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
-      throw new AppError('external_service_error', 'OpenRouter недоступен', { cause: reason });
+      throw unavailable(cause, signal);
     }
 
-    const raw = await response.text();
+    let raw: string;
+    try {
+      raw = await response.text();
+    } catch (cause) {
+      // Заголовки пришли, а тело доехать не успело (таймаут на длинной генерации,
+      // разорванное соединение). Это тот же сбой сети: без обёртки наружу уходил
+      // голый `TimeoutError`, его превращал в `internal_error` уже вызывающий код,
+      // и цепочка моделей не срабатывала.
+      throw unavailable(cause, signal);
+    }
+
     if (!response.ok) {
       throw mapHttpError(response.status, raw);
     }
@@ -504,10 +564,10 @@ export function createOpenRouterProvider(options: OpenRouterOptions = {}): LlmPr
         // та модель, которой реально отвечали на этой попытке, а не первая в цепочке.
         return parseCompletionResponse(raw, { model, table: pricing, fallback: fallbackPrice });
       } catch (error) {
-        if (!isRateLimit(error) || next === undefined) {
+        if (!isRetryable(error, request.signal) || next === undefined) {
           throw error;
         }
-        logModelFallback(model, next, index);
+        logModelFallback(model, next, index, error);
       }
     }
     // Недостижимо: в цепочке минимум основная модель, а последняя попытка

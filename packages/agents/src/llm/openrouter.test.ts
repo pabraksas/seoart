@@ -11,15 +11,28 @@ import {
   type LlmFetchInit,
 } from './openrouter';
 
-/** Ответ-заглушка: статус и текст. */
+/** Ответ-заглушка: статус и текст, либо сбой сети на этом шаге. */
 interface StubResult {
   readonly status?: number;
-  readonly body: string;
+  readonly body?: string;
+  /** Сбой при отправке запроса: DNS, обрыв соединения, таймаут. */
+  readonly error?: Error;
+  /** Сбой при чтении тела: заголовки пришли, тело доехать не успело. */
+  readonly bodyError?: Error;
 }
+
+/** Ошибка, как её даёт в Node `AbortSignal.timeout` — таймаут, а не отмена человеком. */
+const timeoutError = (): Error =>
+  Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+
+/** Ошибка, как её даёт отменённый fetch. */
+const abortError = (): Error =>
+  Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
 
 /**
  * Подменяемая сеть: помнит, куда и с чем сходили. Возвращает результаты по
  * порядку, последний — повторяющимся, чтобы не настраивать лишнее в каждом тесте.
+ * Снятый сигнал ведёт себя как настоящий fetch: бросает AbortError.
  */
 function makeFetchStub(results: StubResult[]) {
   const calls: { url: string; init: LlmFetchInit }[] = [];
@@ -29,14 +42,38 @@ function makeFetchStub(results: StubResult[]) {
       throw new Error('в заглушке закончились ответы');
     }
     calls.push({ url, init });
+    if (init.signal?.aborted === true) {
+      throw abortError();
+    }
+    if (result.error !== undefined) {
+      throw result.error;
+    }
+    const body = result.body ?? '';
     return {
       ok: (result.status ?? 200) < 400,
       status: result.status ?? 200,
-      text: async () => result.body,
+      text: async () => {
+        if (result.bodyError !== undefined) {
+          throw result.bodyError;
+        }
+        return body;
+      },
     };
   };
   return { fetchImpl, calls };
 }
+
+/** Ответ модели «в пустоту»: choices есть, текста нет (пустой ответ модели). */
+const emptyTextBody = (model = 'openai/gpt-5-mini'): string =>
+  JSON.stringify({ model, choices: [{ index: 0, message: { role: 'assistant' } }] });
+
+/** Ответ модели с названной роутером стоимостью. */
+const pricedBody = (content: string, cost: number, model = 'openai/gpt-5-mini'): string =>
+  JSON.stringify({
+    model,
+    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 2000, completion_tokens: 800, cost },
+  });
 
 /** Ответ OpenRouter с ненулевым usage. */
 const completionBody = (content: string, prompt = 1000, completion = 500): string =>
@@ -433,7 +470,14 @@ describe('generateStructured', () => {
 const modelOf = (init: LlmFetchInit | undefined): string =>
   String(JSON.parse(String(init?.body)).model);
 
-describe('429: повтор на запасной модели', () => {
+/**
+ * Цепочка моделей при отказе: повтор на 429, пустом ответе, таймауте, сетевом
+ * сбое и 5xx. Не повторяем: неверный ключ, кривой запрос, наш собственный
+ * internal_error и отмену пользовательским сигналом.
+ */
+describe('Отказ модели: повтор на запасной модели', () => {
+  // ── 429: работало и раньше, регрессия недопустима ─────────────────────────
+
   it('429 → успех на первом fallback: второй запрос уходит следующей моделью цепочки', async () => {
     const { fetchImpl, calls } = makeFetchStub([
       { status: 429, body: 'slow down' },
@@ -494,6 +538,166 @@ describe('429: повтор на запасной модели', () => {
     expect(calls).toHaveLength(1);
   });
 
+  // ── Пустой ответ модели ──────────────────────────────────────────────────
+
+  it('пустой ответ модели (текста нет) → повтор: вторая модель отдаёт текст', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { body: emptyTextBody() },
+      { body: completionBody('Текст со второй попытки') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(modelOf(calls[1]?.init)).toBe('fallback/one:free');
+    expect(result.text).toBe('Текст со второй попытки');
+  });
+
+  it('пустой choices и битый JSON ответа — тот же повтор, что и пустой текст', async () => {
+    const noChoices = makeFetchStub([
+      { body: JSON.stringify({ model: 'm', choices: [] }) },
+      { body: completionBody('ok') },
+    ]);
+    const brokenJson = makeFetchStub([
+      { body: '<html>502Bad Gateway</html>' },
+      { body: completionBody('ok') },
+    ]);
+
+    const first = await createOpenRouterProvider({
+      ...baseOptions,
+      fetchImpl: noChoices.fetchImpl,
+    }).generate({ prompt: 'текст' });
+    const second = await createOpenRouterProvider({
+      ...baseOptions,
+      fetchImpl: brokenJson.fetchImpl,
+    }).generate({ prompt: 'текст' });
+
+    expect(noChoices.calls).toHaveLength(2);
+    expect(first.text).toBe('ok');
+    expect(brokenJson.calls).toHaveLength(2);
+    expect(second.text).toBe('ok');
+  });
+
+  // ── Сеть и таймаут ───────────────────────────────────────────────────────
+
+  it('таймаут основной модели (TimeoutError от AbortSignal.timeout) → повтор', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { error: timeoutError() },
+      { body: completionBody('дошло со второй') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(modelOf(calls[1]?.init)).toBe('fallback/one:free');
+    expect(result.text).toBe('дошло со второй');
+  });
+
+  it('таймаут при чтении тела ответа → повтор, а не internal_error у вызывающего кода', async () => {
+    // Так падает живой прогон: заголовки пришли, длинная генерация оборвалась.
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 200, bodyError: timeoutError() },
+      { body: completionBody('дошло после обрыва тела') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(result.text).toBe('дошло после обрыва тела');
+  });
+
+  it('обрыв соединения → повтор: это отказ канала, а не запроса', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { error: new Error('socket hang up') },
+      { error: new Error('socket hang up') },
+      { body: completionBody('ок после двух обрывов') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(3);
+    expect(result.text).toBe('ок после двух обрывов');
+  });
+
+  // ── 5xx провайдера ───────────────────────────────────────────────────────
+
+  it('5xx шлюза → повтор на запасной модели', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 503, body: 'upstream busy' },
+      { body: completionBody('после 503') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(modelOf(calls[1]?.init)).toBe('fallback/one:free');
+    expect(result.text).toBe('после 503');
+  });
+
+  it('все попытки 5xx → вызовов ровно 3, наружу external_service_error', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ status: 500, body: 'internal' }]);
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' }),
+    ).rejects.toMatchObject({ code: 'external_service_error' });
+
+    expect(calls).toHaveLength(3);
+  });
+
+  // ── Смешанные отказы и границы числа попыток ─────────────────────────────
+
+  it('смешанные отказы: 429 → пустой ответ → таймаут, вызовов 3, ошибка последней попытки', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      { body: emptyTextBody() },
+      { error: timeoutError() },
+    ]);
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' }),
+    ).rejects.toMatchObject({
+      code: 'external_service_error',
+      message: 'OpenRouter недоступен',
+    });
+
+    expect(calls.map((call) => modelOf(call.init))).toEqual([
+      'anthropic/claude-sonnet-4.5',
+      'fallback/one:free',
+      'fallback/two:free',
+    ]);
+  });
+
+  it('число вызовов не больше трёх, даже если запасных моделей четыре', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      { status: 500, body: 'internal' },
+      { error: new Error('socket hang up') },
+      { body: completionBody('эта модель уже не зовётся') },
+    ]);
+
+    await expect(
+      createOpenRouterProvider({
+        ...baseOptions,
+        fallbackModels: ['fb/1:free', 'fb/2:free', 'fb/3:free', 'fb/4:free'],
+        fetchImpl,
+      }).generate({ prompt: 'текст' }),
+    ).rejects.toMatchObject({ code: 'external_service_error' });
+
+    expect(calls).toHaveLength(3);
+  });
+
+  // ── Что повторять нельзя ────────────────────────────────────────────────
+
   it('401 не переключает модель: одна попытка, ошибка ключа', async () => {
     const { fetchImpl, calls } = makeFetchStub([{ status: 401, body: 'invalid key' }]);
 
@@ -504,18 +708,112 @@ describe('429: повтор на запасной модели', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('сетевой сбой на основной модели не переключает: это не лимит провайдера', async () => {
-    let attempts = 0;
-    const fetchImpl: LlmFetch = async () => {
-      attempts += 1;
-      throw new Error('socket hang up');
-    };
+  it('403, validation_error и internal_error повтора не дают', async () => {
+    const forbidden = makeFetchStub([{ status: 403, body: 'blocked' }]);
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl: forbidden.fetchImpl }).generate({
+        prompt: 'текст',
+      }),
+    ).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(forbidden.calls).toHaveLength(1);
+
+    // Кривой запрос отсекается до сети: с другой моделью он кривой не станет.
+    const invalidPrompt = makeFetchStub([{ body: completionBody('ok') }]);
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl: invalidPrompt.fetchImpl }).generate({
+        prompt: '   ',
+      }),
+    ).rejects.toMatchObject({ code: 'validation_error' });
+    expect(invalidPrompt.calls).toHaveLength(0);
+
+    // Провайдер без ключа — internal_error, и сеть не трогается вовсе.
+    const noKey = makeFetchStub([{ body: completionBody('ok') }]);
+    await expect(
+      createOpenRouterProvider({
+        ...baseOptions,
+        apiKey: '',
+        fetchImpl: noKey.fetchImpl,
+      }).generate({ prompt: 'текст' }),
+    ).rejects.toMatchObject({ code: 'internal_error' });
+    expect(noKey.calls).toHaveLength(0);
+  });
+
+  it('отмена пользовательским AbortSignal: одна попытка, повтора нет', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ body: completionBody('ok') }]);
 
     await expect(
-      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' }),
-    ).rejects.toMatchObject({ code: 'external_service_error' });
+      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+        prompt: 'текст',
+        signal: AbortSignal.abort(),
+      }),
+    ).rejects.toMatchObject({
+      code: 'external_service_error',
+      message: 'Запрос к OpenRouter отменён',
+      details: { aborted: true },
+    });
 
-    expect(attempts).toBe(1);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('внутренний таймаут не путается с отменой: без signal он повторим', async () => {
+    // Тот же TimeoutError, но пользовательского сигнала нет — повтор есть.
+    const withSignal = makeFetchStub([{ error: timeoutError() }, { body: completionBody('ok') }]);
+    const withoutSignal = makeFetchStub([
+      { error: timeoutError() },
+      { body: completionBody('ok') },
+    ]);
+
+    const retried = await createOpenRouterProvider({
+      ...baseOptions,
+      fetchImpl: withoutSignal.fetchImpl,
+    }).generate({ prompt: 'текст' });
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl: withSignal.fetchImpl }).generate({
+        prompt: 'текст',
+        signal: AbortSignal.abort(),
+      }),
+    ).rejects.toMatchObject({ message: 'Запрос к OpenRouter отменён' });
+
+    expect(withoutSignal.calls).toHaveLength(2);
+    expect(retried.text).toBe('ok');
+    // Отменённый сигнал не даёт второй попытки даже при том же таймауте.
+    expect(withSignal.calls).toHaveLength(1);
+  });
+
+  // ── Учёт берётся из успешной попытки ────────────────────────────────────
+
+  it('cost и токены берутся из ответа успешной попытки, а не из неудачных', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      { body: pricedBody('ok', 0.0042) },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(result.usage).toEqual({
+      promptTokens: 2000,
+      completionTokens: 800,
+      costUsd: 0.0042,
+    });
+  });
+
+  it('модель в результате — та, что реально отвечала (её id из ответа третьей попытки)', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { error: timeoutError() },
+      { status: 502, body: 'bad gateway' },
+      { body: pricedBody('ok', 0, 'fallback/actual-model:free') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(3);
+    expect(result.model).toBe('fallback/actual-model:free');
   });
 
   it('fallback без id модели в ответе: в результат попадает фактически использованная модель и её cost', async () => {
@@ -534,7 +832,9 @@ describe('429: повтор на запасной модели', () => {
     expect(result.usage).toEqual({ promptTokens: 900, completionTokens: 100, costUsd: 0 });
   });
 
-  it('переключение видно в логе: имена моделей есть, ключа нет', async () => {
+  // ── Журнал переключения ─────────────────────────────────────────────────
+
+  it('переключение видно в логе: имена моделей и причина, ключа нет', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const { fetchImpl } = makeFetchStub([
@@ -548,11 +848,40 @@ describe('429: повтор на запасной модели', () => {
       const line = String(warn.mock.calls[0]?.[0] ?? '');
       expect(line).toContain('anthropic/claude-sonnet-4.5');
       expect(line).toContain('fallback/one:free');
+      expect(line).toContain('rate_limited');
       expect(line).not.toContain('sk-or-test');
     } finally {
       warn.mockRestore();
     }
   });
+
+  it('формулировка лога нейтральная: пустой ответ — это не «429 от …»', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { fetchImpl } = makeFetchStub([
+        { body: emptyTextBody() },
+        { status: 503, body: 'upstream' },
+        { body: completionBody('ok') },
+      ]);
+
+      await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' });
+
+      const lines = warn.mock.calls.map((call) => String(call[0]));
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toContain('external_service_error');
+      expect(lines[0]).toContain('без текста');
+      expect(lines[1]).toContain('external_service_error');
+      for (const line of lines) {
+        // Статусы остаются в details ошибки, в нейтральной строке журнала их нет.
+        expect(line).not.toMatch(/429/);
+        expect(line).not.toContain('slow down');
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // ── Structured-вариант идёт той же цепочкой ─────────────────────────────
 
   it('structured тоже доезжает до fallback: json проходит схему со второй попытки', async () => {
     const { fetchImpl, calls } = makeFetchStub([
@@ -572,5 +901,22 @@ describe('429: повтор на запасной модели', () => {
       model: 'fallback/one:free',
       response_format: { type: 'json_object' },
     });
+  });
+
+  it('structured: пустой ответ модели → повтор, объект приходит со второй попытки', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { body: emptyTextBody() },
+      { status: 500, body: 'internal' },
+      { body: completionBody('{"title":"После двух отказов"}') },
+    ]);
+    const schema = { parse: (data: unknown) => data as { title: string } };
+
+    const result = await createOpenRouterProvider({
+      ...baseOptions,
+      fetchImpl,
+    }).generateStructured({ prompt: 'заголовок' }, schema);
+
+    expect(calls).toHaveLength(3);
+    expect(result.object).toEqual({ title: 'После двух отказов' });
   });
 });
