@@ -226,6 +226,22 @@ export const ru: Dictionary = {
       articlesStatusLabel: 'Статус',
       articlesDateLabel: 'Дата',
       articlesCostLabel: 'Себестоимость',
+      /** Отдельная страница одной статьи: метаданные версии и её текст. */
+      article: {
+        back: 'Назад к проекту',
+        heading: 'Статья',
+        versionLabel: 'Версия',
+        readingTimeLabel: 'Время чтения',
+        readingTimeUnit: 'мин',
+        slugLabel: 'Slug',
+        metaHeading: 'SEO-метаданные',
+        metaTitleLabel: 'Meta title',
+        metaDescriptionLabel: 'Meta description',
+        metaKeywordsLabel: 'Meta keywords',
+        outlineHeading: 'План статьи',
+        bodyHeading: 'Текст статьи',
+        noVersion: 'Текста пока нет: у статьи нет текущей версии с markdown.',
+      },
       articleStatuses: {
         planned: 'Запланирована',
         generating: 'Генерация',

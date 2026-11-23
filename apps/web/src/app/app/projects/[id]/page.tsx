@@ -243,7 +243,14 @@ export default async function ProjectPage({
               return (
                 <li key={article.slug} className="grid gap-2 p-4 sm:grid-cols-[1fr_auto_auto_auto_auto] sm:items-baseline">
                   <div className="min-w-0 space-y-1">
-                    <p className="truncate font-medium text-neutral-900">{article.title}</p>
+                    <p className="truncate font-medium text-neutral-900">
+                      <Link
+                        href={`/app/projects/${project.id}/articles/${article.id}`}
+                        className="underline decoration-neutral-300 underline-offset-2 hover:text-neutral-700"
+                      >
+                        {article.title}
+                      </Link>
+                    </p>
                     <p className="truncate text-sm text-neutral-500">/{article.slug}</p>
                   </div>
                   <span className="text-sm text-neutral-500">

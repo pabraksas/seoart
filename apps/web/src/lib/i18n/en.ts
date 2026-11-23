@@ -234,6 +234,22 @@ export const en = {
       articlesStatusLabel: 'Status',
       articlesDateLabel: 'Date',
       articlesCostLabel: 'Cost',
+      /** Отдельная страница одной статьи: метаданные версии и её текст. */
+      article: {
+        back: 'Back to the project',
+        heading: 'Article',
+        versionLabel: 'Version',
+        readingTimeLabel: 'Reading time',
+        readingTimeUnit: 'min',
+        slugLabel: 'Slug',
+        metaHeading: 'SEO metadata',
+        metaTitleLabel: 'Meta title',
+        metaDescriptionLabel: 'Meta description',
+        metaKeywordsLabel: 'Meta keywords',
+        outlineHeading: 'Outline',
+        bodyHeading: 'Article text',
+        noVersion: 'There is no text yet: this article has no current version with markdown.',
+      },
       articleStatuses: {
         planned: 'Planned',
         generating: 'Generating',
