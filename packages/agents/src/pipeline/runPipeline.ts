@@ -224,6 +224,9 @@ export async function runPipeline(
           ...(context.idea.angle === undefined ? {} : { angle: context.idea.angle }),
           language: context.language,
           siteHost: hostOf(context.siteUrl),
+          // Второй слой источников: если выдача молчит, research соберёт их из
+          // уже скачанных страниц сайта.
+          pages: crawl?.pages ?? [],
           ...(signal === undefined ? {} : { signal }),
         },
         deps,

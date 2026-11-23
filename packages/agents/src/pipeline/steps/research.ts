@@ -14,10 +14,25 @@
  * Тезис источника выводится из сниппета детерминированно (первые два
  * предложения): вызов модели здесь добавил бы стоимость и нестабильность,
  * а на качестве тезисов — почти нет.
+ *
+ * Нишевая русскоязычная тема (НИОКР, роботизация производства) может не дать
+ * выдачи ни в одном бесплатном источнике. Ронять из-за этого генерацию нельзя,
+ * поэтому есть второй слой: если выдача пуста или источник упал, источники
+ * строятся из страниц сайта, собранных шагом `crawl`, — это настоящие URL и
+ * настоящие тексты сайта, никаких домыслов. Только если страниц тоже нет,
+ * наружу уходит прежняя `external_service_error`: данных для источников нет
+ * вообще. О том, что сработал второй слой, сообщает `onFallback` (по умолчанию
+ * — stdout процесса), в артефакте поля для метки нет.
  */
 
-import { AppError } from '@seobot/shared';
-import { researchArtifactSchema, type ResearchArtifact, type ResearchSource } from '../artifacts';
+import { AppError, isAppError } from '@seobot/shared';
+import {
+  researchArtifactSchema,
+  type CrawledPage,
+  type ResearchArtifact,
+  type ResearchSource,
+} from '../artifacts';
+import type { SerpResult } from '../../serp';
 import { collapseInline, dedupe, firstSentences, truncate } from '../text';
 import { STEP_DEFAULT_MODEL, defineStep, type PipelineDeps, type StepResult } from '../types';
 
@@ -41,16 +56,46 @@ export interface ResearchInput {
   readonly language: string;
   /** Хост сайта проекта: его страницы из выдачи убираем. */
   readonly siteHost?: string;
+  /**
+   * Страницы сайта из шага `crawl`. Нужны как второй слой источников: когда
+   * выдача пуста или источник упал, источники собираются из них.
+   */
+  readonly pages?: readonly CrawledPage[];
+  /** Сообщить, что источники взяты из страниц сайта; по умолчанию — stdout. */
+  readonly onFallback?: (notice: ResearchFallbackNotice) => void;
   readonly sourceLimit?: number;
   readonly questionLimit?: number;
   readonly signal?: AbortSignal;
 }
 
-/** Поиск не дал ничего: шаг повторим, но не молча. */
-function noResultsError(query: string): AppError {
+/** Почему пришлось идти в страницы сайта и что из этого вышло. */
+export interface ResearchFallbackNotice {
+  /** `empty_serp` — выдача вернула ноль строк, `serp_error` — источник ошибся. */
+  readonly reason: 'empty_serp' | 'serp_error';
+  readonly query: string;
+  /** Сколько источников удалось собрать из страниц сайта. */
+  readonly sourcesFromPages: number;
+  /** Код или имя ошибки выдачи: для журнала, наружу не уходит. */
+  readonly serpError?: string;
+}
+
+/** Поиск и страницы сайта не дали ничего: шаг повторим, но не молча. */
+function noResultsError(
+  query: string,
+  failure: SerpFailure | undefined,
+): AppError {
   return new AppError('external_service_error', 'Поиск не дал результатов', {
-    details: { reason: 'empty_serp', query },
+    details: {
+      reason: 'empty_serp',
+      query,
+      ...(failure === undefined ? {} : { serp: failure }),
+    },
   });
+}
+
+/** Печатается в процесс, когда подхватил второй слой источников. */
+function defaultOnFallback(notice: ResearchFallbackNotice): void {
+  console.info('[research] источники взяты из страниц сайта (fallback)', notice);
 }
 
 function hostOf(url: string): string {
@@ -89,6 +134,100 @@ function toSource(result: { url: string; title: string; snippet: string }): Rese
   };
 }
 
+/** Абсолютный http(s)-адрес без якоря; пустая строка — «адреса нет». */
+function absoluteUrl(raw: string): string {
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return '';
+    }
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return '';
+  }
+}
+
+/** Что сниппет у страницы: сначала `description`, потом `summary`. */
+function pageSnippet(page: CrawledPage): string {
+  return collapseInline(page.description ?? '') || collapseInline(page.summary ?? '');
+}
+
+/**
+ * Второй слой источников — страницы сайта из `crawl`: те же поля, что у строки
+ * выдачи (url/title/snippet), поэтому тезис считается тем же `toSource`.
+ * Ключевые страницы идут первыми, дубли по URL и страницы без текста отбрасываются.
+ */
+function sourcesFromPages(pages: readonly CrawledPage[], limit: number): ResearchSource[] {
+  const ordered = [...pages.filter((page) => page.isKey), ...pages.filter((page) => !page.isKey)];
+  const seen = new Set<string>();
+  const sources: ResearchSource[] = [];
+
+  for (const page of ordered) {
+    const url = absoluteUrl(page.url);
+    const title = collapseInline(page.title ?? '');
+    const snippet = pageSnippet(page);
+    if (url === '' || (title === '' && snippet === '')) {
+      continue;
+    }
+    if (seen.has(url)) {
+      continue;
+    }
+    seen.add(url);
+    sources.push(toSource({ url, title, snippet }));
+    if (sources.length >= limit) {
+      break;
+    }
+  }
+  return sources;
+}
+
+/** Как назвать ошибку выдачи в журнале, не показывая её наружу. */
+function failureCode(error: unknown): string {
+  if (isAppError(error)) {
+    return error.code;
+  }
+  return error instanceof Error ? error.name : 'unknown';
+}
+
+/** Работу сняли: fallback не имеет права прятать отмену за удачным ответом. */
+function isAbort(signal: AbortSignal | undefined, error: unknown): boolean {
+  if (signal?.aborted === true) {
+    return true;
+  }
+  return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
+}
+
+interface SerpFailure {
+  readonly reason: 'empty_serp' | 'serp_error';
+  readonly error: string;
+}
+
+/**
+ * Выдача и её итог: пустой список и ошибка источника — одинаково «источников
+ * нет, идём в страницы сайта». Не терпим только отмену и `internal_error`:
+ * это снятая задача и наш баг, их прятать нельзя.
+ */
+async function searchSerp(
+  serp: PipelineDeps['serp'],
+  query: string,
+  limit: number,
+  signal: AbortSignal | undefined,
+): Promise<{ results: SerpResult[]; failure?: SerpFailure }> {
+  try {
+    const results = await serp.search(query, limit);
+    if (results.length > 0) {
+      return { results };
+    }
+    return { results: [], failure: { reason: 'empty_serp', error: 'empty' } };
+  } catch (error) {
+    if (isAbort(signal, error) || (isAppError(error) && error.code === 'internal_error')) {
+      throw error;
+    }
+    return { results: [], failure: { reason: 'serp_error', error: failureCode(error) } };
+  }
+}
+
 /** Вопрос ли это: подсказки ввода бывают и простыми фразами. */
 function isQuestion(phrase: string): boolean {
   return QUESTION_HINT_RE.test(phrase) || phrase.includes('?');
@@ -113,7 +252,12 @@ export async function runResearch(
   );
   const siteHost = input.siteHost === undefined ? '' : normalizeHostInput(input.siteHost);
 
-  const results = await deps.serp.search(query, sourceLimit * SERP_OVERFETCH);
+  const { results, failure } = await searchSerp(
+    deps.serp,
+    query,
+    sourceLimit * SERP_OVERFETCH,
+    input.signal,
+  );
   const counts = new Map<string, number>();
   const sources: ResearchSource[] = [];
   for (const result of results) {
@@ -127,8 +271,20 @@ export async function runResearch(
       break;
     }
   }
+
   if (sources.length === 0) {
-    throw noResultsError(query);
+    const fromPages = sourcesFromPages(input.pages ?? [], sourceLimit);
+    if (fromPages.length === 0) {
+      throw noResultsError(query, failure);
+    }
+    sources.push(...fromPages);
+    const notice: ResearchFallbackNotice = {
+      reason: failure?.reason ?? 'empty_serp',
+      query,
+      sourcesFromPages: fromPages.length,
+      ...(failure === undefined ? {} : { serpError: failure.error }),
+    };
+    (input.onFallback ?? defaultOnFallback)(notice);
   }
 
   let questions: string[];

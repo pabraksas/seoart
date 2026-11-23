@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { AppError } from '@seobot/shared';
 import { runPipeline } from './runPipeline';
@@ -218,6 +218,33 @@ describe('runPipeline', () => {
     expect(starts).toEqual(
       PIPELINE_STEPS.filter((step) => step !== 'cover-image'),
     );
+  });
+
+  it('даёт research страницы из crawl: пустая выдача не роняет генерацию', async () => {
+    const { deps } = harness();
+    const { starts, hooks } = recorder();
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+
+    try {
+      const result = await runPipeline(
+        CONTEXT,
+        { ...deps, serp: stubSerp([]) },
+        hooks,
+        { steps: ['crawl', 'research'] },
+      );
+
+      expect(starts).toEqual(['crawl', 'research']);
+      expect(result.artifacts.research?.sources.map((source) => source.url)).toEqual([
+        `${SITE}/`,
+        `${SITE}/catalog`,
+      ]);
+      expect(result.artifacts.research?.sources[0]?.snippet).toContain('Кофемолки Mola');
+      // Про fallback пишет сам шаг: в журнале воркера видно, что источники не из поиска.
+      expect(String(info.mock.calls[0]?.[0])).toContain('fallback');
+      expect(info.mock.calls[0]?.[1]).toMatchObject({ sourcesFromPages: 2 });
+    } finally {
+      info.mockRestore();
+    }
   });
 
   it('перезапускает один шаг по готовым артефактам, не трогая предыдущие', async () => {
