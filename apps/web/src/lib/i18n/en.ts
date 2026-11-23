@@ -292,6 +292,59 @@ export const en = {
     backHome: 'Back to the home page',
   },
 
+  /**
+   * `/referral` — страница реферальной программы. Самой программы ещё нет
+   * (этап P5 плана parity): коды не выпускаются, приглашения не считаются,
+   * кредиты не начисляются. Поэтому здесь нет ни одной суммы — только механика
+   * «пригласил → получили оба» и плашка о том, что награды подключат позже.
+   */
+  referral: {
+    heading: 'Refer a friend',
+    subheading:
+      'Send a friend a link with your code. Once the programme is live, a signup through that link credits both of you.',
+    notice:
+      'The programme is not live yet. Codes, signup attribution and credit rewards are stage P5 of our roadmap: today nothing is credited on either side, and we are not announcing amounts — the numbers appear on this page the day the programme starts.',
+    shareHeading: 'Your invite link',
+    shareText:
+      'Copy the link and send it anywhere — a message, a post, the footer of your own blog.',
+    codeLabel: 'Referral code',
+    codePlaceholder: 'your-code',
+    codeHint:
+      'Personal codes are issued when the programme goes live. Until then, type any code to see how the link will look: nothing is stored on our side yet.',
+    codeFormat: '4 to 32 characters: letters, digits, hyphen or underscore.',
+    linkLabel: 'Invite link',
+    copyCta: 'Copy link',
+    copiedText: 'Link copied.',
+    copyInvalidText: 'Enter a code first — only then is there a link to copy.',
+    copyFailedText:
+      'The browser would not let us write to the clipboard. The link is selected: press Ctrl+C, or Cmd+C on macOS.',
+    checkHeading: 'Got a code from a friend?',
+    checkText:
+      'Paste it here to check the format. Registering with a code starts being credited once the programme is live; today the code only travels in the link.',
+    checkLabel: 'Code from a friend',
+    checkCta: 'Check code',
+    checkOkText: 'The format is right. Nothing is credited yet: the programme has not started.',
+    checkBadText: 'This does not look like a referral code.',
+    registerCta: 'Sign up with this code',
+    howHeading: 'How it is going to work',
+    how: [
+      {
+        title: 'You send the link',
+        text: 'Every invite link carries one code. When the programme goes live, that code is issued from your account and cannot be someone else’s.',
+      },
+      {
+        title: 'Your friend signs up',
+        text: 'They open the link and register, so the code stays attached to the new account from the very first request.',
+      },
+      {
+        title: 'Both of you get credits',
+        text: 'Credits land on both balances at the moment the programme defines. Exact numbers are announced with the launch — we do not promise figures we have not measured.',
+      },
+    ],
+    faqCta: 'Read the FAQ',
+    backHome: 'Back to the home page',
+  },
+
   pricing: {
     heading: 'Pricing',
     subheading:
@@ -361,10 +414,10 @@ export const en = {
     tools: 'Free tools',
     faq: 'FAQ',
     /**
-     * Ссылки на `/referral` в подвале нет намеренно: страницу реферальной
-     * программы делает этап P5 плана parity, а битая ссылка в подвале хуже,
-     * чем отсутствующая.
+     * Ссылка ведёт на `/referral`: страница есть, но сама программа включается
+     * на этапе P5, поэтому текст страницы честно говорит «наград пока нет».
      */
+    referral: 'Referrals',
   },
 
   /**

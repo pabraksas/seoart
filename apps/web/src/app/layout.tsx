@@ -90,6 +90,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
               <Link href="/faq" className="hover:text-neutral-900">
                 {dictionary.footer.faq}
               </Link>
+              <Link href="/referral" className="hover:text-neutral-900">
+                {dictionary.footer.referral}
+              </Link>
               <Link href="/terms" className="hover:text-neutral-900">
                 {dictionary.footer.terms}
               </Link>

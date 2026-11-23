@@ -9,14 +9,52 @@
  *
  * Аккордеон — на родных `details`/`summary`: состояние раскрытия ведёт браузер,
  * JavaScript на странице не нужен вовсе, поэтому контент виден и без JS, и
- * поисковику.
+ * поисковику. Единственный скрипт на странице — `application/ld+json`: это
+ * данные для поисковика (`FAQPage`), а не код, он ничего не исполняет.
  */
 
 import type { Metadata } from 'next';
 import Link from 'next/link';
 
-import { getDictionary } from '@/lib/i18n';
+import { type Dictionary, getDictionary } from '@/lib/i18n';
 import type { SearchParams } from '@/lib/search-params';
+
+/**
+ * Разметка `FAQPage` (schema.org — схема, которую читают поисковики): список
+ * вопросов и ответов тем же текстом, что в аккордеоне, потому что взят из того
+ * же словаря. Разойтись «что видит человек» и «что видит поисковик» не может.
+ */
+function faqJsonLd(groups: Dictionary['faq']['groups']): string {
+  const payload = {
+    '@context': 'https://schema.org',
+    '@type': 'FAQPage',
+    mainEntity: groups.flatMap((group) =>
+      group.items.map((item) => ({
+        '@type': 'Question',
+        name: item.q,
+        acceptedAnswer: { '@type': 'Answer', text: item.a },
+      })),
+    ),
+  };
+  return safeJsonLd(payload);
+}
+
+/**
+ * JSON для `<script>` — с экранированными `&`, `<`, `>` и U+2028/U+2029.
+ *
+ * Без этого ответ со строкой `</script>` закрыл бы тег прямо внутри текста и
+ * чужой HTML поехал бы в страницу, а U+2028 и U+2029 — допустимые символы JSON,
+ * но в JavaScript разделители строк: их по-разному читают JSON-парсер и парсер
+ * скрипта. Последовательность `\uXXXX` — для обоих тот же символ.
+ */
+function safeJsonLd(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/&/g, '\\u0026')
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
 
 export async function generateMetadata({
   searchParams,
@@ -81,6 +119,14 @@ export default async function FaqPage({ searchParams }: { readonly searchParams:
           {copy.backHome}
         </Link>
       </p>
+
+      {/* FAQPage для поисковика: вопросы и ответы те же, что в аккордеоне выше.
+          dangerouslySetInnerHTML — потому что содержимое `<script>` Next не
+          экранирует сам, а строку мы получили из safeJsonLd. */}
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: faqJsonLd(copy.groups) }}
+      />
     </div>
   );
 }
