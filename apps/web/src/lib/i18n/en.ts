@@ -214,6 +214,15 @@ export const en = {
       creditsLabel: 'Credits',
       generateCta: 'Generate now',
       approveCta: 'Approve',
+      /** Баннер после редиректа «Generate now»: статусы ?started= / ?error=. */
+      banners: {
+        started:
+          'Queued. The next scheduler tick will create the article — it will appear in the list below.',
+        insufficientCredits:
+          'Not enough credits for another generation. Wait for the next period or change your plan.',
+        projectNotFound: 'We could not find this project.',
+        viewArticles: 'Go to the articles',
+      },
       approveHint: 'Approving moves the article to ready; it becomes visible through the public API.',
       generateHint:
         'Queues the project for the next scheduler tick; the agent decides whether to write an article.',

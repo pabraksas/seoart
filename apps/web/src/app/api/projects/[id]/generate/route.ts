@@ -6,24 +6,30 @@
  * подхватит проект, у которого next_run_at ≤ now(), и решит, пора ли создавать
  * статью. Здесь только сдвигаем плановый запуск на «сейчас».
  *
- * Ответы:
- *   202 { queued: true }   — next_run_at обновлён, тик подхватит
- *   401 { error }          — нет сессии
- *   402 { error }          — кредитов нет
- *   404 { error }          — проект не найден или принадлежит чужому аккаунту
+ * Ответы — 303-редиректы, потому что кнопка — обычная HTML-форма: браузер
+ * делает POST и умеет только открыть Location, JSON он показывал бы голым.
+ *   /app/projects/:id?started=1              — next_run_at обновлён, тик подхватит
+ *   /login?error=unauthorized                — нет сессии
+ *   /app/projects/:id?error=insufficient_credits — кредитов нет
+ *   /app?error=project_not_found             — проект не найден или чужой
  */
 
 import { getDb } from '@seobot/db';
 import { getCurrentActor } from '@/lib/session';
 
-/** 404 без деталей: не раскрываем, есть ли проект, просто чужой он. */
-function notFound(): Response {
-  return Response.json({ error: 'not_found' }, { status: 404 });
+/** 303: браузер после POST обязан открыть новый URL, а не кэшированный GET. */
+function redirect(location: string): Response {
+  return new Response(null, { status: 303, headers: { Location: location } });
 }
 
-/** 402: кредиты — валюта генерации, без них запуск бессмыслен. */
-function insufficientCredits(): Response {
-  return Response.json({ error: 'insufficient_credits' }, { status: 402 });
+/** Чужой/несуществующий проект: не раскрываем детали, ведём на список сайтов. */
+function projectNotFound(): Response {
+  return redirect('/app?error=project_not_found');
+}
+
+/** Нет сессии: вход, и страница логина сама покажет ошибку по коду. */
+function unauthorized(): Response {
+  return redirect('/login?error=unauthorized');
 }
 
 export async function POST(
@@ -32,7 +38,7 @@ export async function POST(
 ): Promise<Response> {
   const actor = await getCurrentActor();
   if (actor === null) {
-    return Response.json({ error: 'unauthorized' }, { status: 401 });
+    return unauthorized();
   }
 
   const { id } = await context.params;
@@ -49,12 +55,12 @@ export async function POST(
   `;
   const row = rows[0];
   if (row === undefined) {
-    return notFound();
+    return projectNotFound();
   }
 
   const credits = Number(row.credits);
   if (credits <= 0) {
-    return insufficientCredits();
+    return redirect(`/app/projects/${id}?error=insufficient_credits`);
   }
 
   // next_run_at = «сейчас»: ближайший тик планировщика увидит проект и сам
@@ -66,5 +72,5 @@ export async function POST(
     WHERE id = ${id} AND account_id = ${actor.account.id}
   `;
 
-  return Response.json({ queued: true }, { status: 202 });
+  return redirect(`/app/projects/${id}?started=1`);
 }

@@ -48,17 +48,38 @@ interface ArticleRow {
 /**
  * Страница одного проекта: детали сайта, контент-план (идеи), список статей
  * и кнопка «Generate now». Кнопка — обычная HTML-форма без JS: POST шлёт
- * next_run_at = now(), планировщик подхватит проект ближайшим тиком.
+ * next_run_at = now(), планировщик подхватит проект ближайшим тиком, а
+ * редирект 303 возвращает пользователя сюда же с флагом `?started=1` или
+ * `?error=…` — страницу это превращает в баннер над деталями.
  */
 export default async function ProjectPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const actor = await requireActor();
   const dictionary = await getDictionary();
   const copy = dictionary.auth.project;
   const { id } = await params;
+
+  // Баннер «после действия»: статус приходит в URL, не в сессии, поэтому
+  // читаем параметр и показываем ровно один баннер — приоритет ошибке.
+  const query = await searchParams;
+  const first = (key: string): string | undefined => {
+    const value = query[key];
+    return Array.isArray(value) ? value[0] : value;
+  };
+  const error = first('error');
+  let banner: string | null = null;
+  if (error === 'insufficient_credits') {
+    banner = copy.banners.insufficientCredits;
+  } else if (error === 'project_not_found') {
+    banner = copy.banners.projectNotFound;
+  } else if (first('started') === '1') {
+    banner = copy.banners.started;
+  }
 
   const db = getDb();
   // Проект только в рамках аккаунта: чужой — не показываем, а уводим на список.
@@ -120,6 +141,24 @@ export default async function ProjectPage({
           {copy.back}
         </Link>
       </div>
+
+      {banner !== null ? (
+        <div
+          className={
+            banner === copy.banners.started
+              ? 'rounded-xl border border-emerald-200 bg-emerald-50 p-4'
+              : 'rounded-xl border border-amber-200 bg-amber-50 p-4'
+          }
+          role="status"
+        >
+          <p className="text-sm text-neutral-800">{banner}</p>
+          {banner === copy.banners.started ? (
+            <a href="#articles" className="mt-1 inline-block text-sm font-medium text-emerald-700 underline">
+              {copy.banners.viewArticles}
+            </a>
+          ) : null}
+        </div>
+      ) : null}
 
       <header className="space-y-3">
         <h1 className="text-3xl font-semibold tracking-tight">{project.name}</h1>
@@ -191,7 +230,7 @@ export default async function ProjectPage({
         )}
       </section>
 
-      <section className="space-y-4">
+      <section id="articles" className="space-y-4">
         <h2 className="text-xl font-semibold tracking-tight">{copy.articlesHeading}</h2>
         {articles.length === 0 ? (
           <p className="rounded-xl border border-dashed border-neutral-300 p-6 text-sm text-neutral-500">
