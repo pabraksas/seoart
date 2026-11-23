@@ -4,6 +4,7 @@ import Link from 'next/link';
 
 import { LocaleSwitcher } from '@/components/locale-switcher';
 import { dictionaries, getDictionary, getLocale } from '@/lib/i18n';
+import { getCurrentActor } from '@/lib/session';
 
 import './globals.css';
 
@@ -24,19 +25,39 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function RootLayout({ children }: { children: ReactNode }) {
   const locale = await getLocale();
   const dictionary = dictionaries[locale];
+  // Авторизованный пользователь: логотип и Home ведут в кабинет, в навигации —
+  // Dashboard и Logout. Гость видит старое меню.
+  const actor = await getCurrentActor();
+  const homeHref = actor !== null ? '/app' : '/';
 
   return (
     <html lang={locale} className="h-full">
       <body className="flex min-h-full flex-col bg-white font-sans text-neutral-900 antialiased">
         <header className="border-b border-neutral-200">
           <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-4 px-6 py-5">
-            <Link href="/" className="text-lg font-semibold tracking-tight">
+            <Link href={homeHref} className="text-lg font-semibold tracking-tight">
               {dictionary.product.name}
             </Link>
             <nav className="flex items-center gap-6 text-sm text-neutral-600">
-              <Link href="/" className="hover:text-neutral-900">
-                {dictionary.nav.home}
-              </Link>
+              {actor !== null ? (
+                <>
+                  <Link href="/app" className="hover:text-neutral-900">
+                    {dictionary.nav.dashboard}
+                  </Link>
+                  <form action="/api/auth/logout" method="post">
+                    <button
+                      type="submit"
+                      className="cursor-pointer hover:text-neutral-900"
+                    >
+                      {dictionary.nav.logout}
+                    </button>
+                  </form>
+                </>
+              ) : (
+                <Link href="/" className="hover:text-neutral-900">
+                  {dictionary.nav.home}
+                </Link>
+              )}
               <Link href="/pricing" className="hover:text-neutral-900">
                 {dictionary.nav.pricing}
               </Link>

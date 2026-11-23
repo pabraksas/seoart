@@ -1,7 +1,14 @@
 import type { Metadata } from 'next';
+import Link from 'next/link';
 
 import { getDictionary } from '@/lib/i18n';
+import { getCurrentActor } from '@/lib/session';
 import { type SearchParams } from '@/lib/search-params';
+
+/** Детерминированный slug тарифа из его названия: латиница, в нижнем регистре. */
+function planSlug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+}
 
 export async function generateMetadata({
   searchParams,
@@ -17,6 +24,10 @@ export async function generateMetadata({
 
 export default async function PricingPage({ searchParams }: { searchParams: SearchParams }) {
   const dictionary = await getDictionary(await searchParams);
+  // Гость идёт регистрироваться с выбранным тарифом, авторизованный — в кабинет;
+  // настоящий checkout подключат с биллингом (M5), параметр ?plan= уже передаётся.
+  const isSignedIn = (await getCurrentActor()) !== null;
+  const planBase = isSignedIn ? '/app' : '/register';
 
   return (
     <div className="space-y-10">
@@ -54,10 +65,13 @@ export default async function PricingPage({ searchParams }: { searchParams: Sear
               </div>
             </dl>
 
-            {/* Ссылки на оплату и регистрацию появятся вместе с биллингом. */}
-            <span className="mt-auto inline-flex justify-center rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white">
+            {/* CTA ведёт в следующий шаг: регистрация или кабинет; сам checkout появится вместе с биллингом (M5). */}
+            <Link
+              href={`${planBase}?plan=${planSlug(plan.name)}`}
+              className="mt-auto inline-flex justify-center rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700"
+            >
               {plan.cta}
-            </span>
+            </Link>
           </li>
         ))}
       </ul>

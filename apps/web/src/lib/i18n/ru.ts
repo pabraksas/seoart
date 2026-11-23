@@ -24,6 +24,7 @@ export const ru: Dictionary = {
     pricing: 'Тарифы',
     login: 'Войти',
     register: 'Создать аккаунт',
+    dashboard: 'Кабинет',
     logout: 'Выйти',
     localeLabel: 'Язык',
     localeNames: {
@@ -37,6 +38,8 @@ export const ru: Dictionary = {
     subheading:
       'Дайте агенту один URL. Он изучит сайт, решит, какие темы заслуживают статьи, и напишет их — готовый текст вы забираете через API.',
     cta: 'Смотреть тарифы',
+    /** Кнопка «в кабинет» для авторизованного: вместо Login/Register. */
+    openDashboard: 'Открыть кабинет',
     howItWorksHeading: 'Как это работает',
     steps: [
       {

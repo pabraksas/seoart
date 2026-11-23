@@ -26,6 +26,7 @@ export const en = {
 
   nav: {
     home: 'Home',
+    dashboard: 'Dashboard',
     pricing: 'Pricing',
     login: 'Log in',
     register: 'Create account',
@@ -44,6 +45,8 @@ export const en = {
     subheading:
       'Give the agent one URL. It studies your site, decides which topics deserve an article and writes them — you take the finished text through the API.',
     cta: 'See pricing',
+    /** Кнопка «в кабинет» для авторизованного: вместо Login/Register. */
+    openDashboard: 'Open dashboard',
     howItWorksHeading: 'How it works',
     steps: [
       {

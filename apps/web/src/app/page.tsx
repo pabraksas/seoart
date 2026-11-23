@@ -1,10 +1,16 @@
 import Link from 'next/link';
 
 import { getDictionary } from '@/lib/i18n';
+import { getCurrentActor } from '@/lib/session';
 import { type SearchParams } from '@/lib/search-params';
 
 export default async function HomePage({ searchParams }: { searchParams: SearchParams }) {
   const dictionary = await getDictionary(await searchParams);
+  // Авторизованный уже прошёл регистрацию: вместо Login/Register показываем
+  // «Open dashboard» и ведём CTA сразу в кабинет.
+  const actor = await getCurrentActor();
+  const isSignedIn = actor !== null;
+  const ctaHref = isSignedIn ? '/app' : '/pricing';
 
   return (
     <div className="space-y-16">
@@ -14,20 +20,28 @@ export default async function HomePage({ searchParams }: { searchParams: SearchP
         </h1>
         <p className="max-w-2xl text-lg text-neutral-600">{dictionary.home.subheading}</p>
         <Link
-          href="/pricing"
+          href={ctaHref}
           className="inline-flex rounded-md bg-neutral-900 px-5 py-3 text-sm font-medium text-white hover:bg-neutral-700"
         >
-          {dictionary.home.cta}
+          {isSignedIn ? dictionary.home.openDashboard : dictionary.home.cta}
         </Link>
 
-        <p className="flex items-center gap-6 text-sm text-neutral-600">
-          <Link href="/login" className="font-medium text-neutral-900 underline">
-            {dictionary.nav.login}
-          </Link>
-          <Link href="/register" className="font-medium text-neutral-900 underline">
-            {dictionary.nav.register}
-          </Link>
-        </p>
+        {isSignedIn ? (
+          <p className="text-sm text-neutral-600">
+            <Link href="/app" className="font-medium text-neutral-900 underline">
+              {dictionary.home.openDashboard}
+            </Link>
+          </p>
+        ) : (
+          <p className="flex items-center gap-6 text-sm text-neutral-600">
+            <Link href="/login" className="font-medium text-neutral-900 underline">
+              {dictionary.nav.login}
+            </Link>
+            <Link href="/register" className="font-medium text-neutral-900 underline">
+              {dictionary.nav.register}
+            </Link>
+          </p>
+        )}
       </section>
 
       <section className="space-y-6">
