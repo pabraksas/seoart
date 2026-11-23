@@ -58,6 +58,17 @@ const envSchema = z.object({
 
   // --- Языковые модели через OpenRouter ---
   /**
+   * Имя провайдера LLM зафиксировано явно: пайплайн умеет говорить только с
+   * OpenRouter (шлюз к нескольким вендорам одним API). Значение вне списка —
+   * ошибка на старте, а не молчаливый запрос в неизвестный шлюз.
+   */
+  LLM_PROVIDER: z.preprocess(
+    emptyToUndefined,
+    z.enum(['openrouter'], {
+      error: 'пока поддерживается только openrouter',
+    }).default('openrouter'),
+  ),
+  /**
    * Ключи провайдеров — `.optional()`: тесты и dev-контейнер должны
    * запускаться без них. Проверка «ключ задан» живёт в самом провайдере
    * (`@seobot/agents`, llm/images), где реально уходит запрос: там ошибка
@@ -71,9 +82,17 @@ const envSchema = z.object({
       .url({ error: 'ожидался URL, например https://openrouter.ai/api/v1' })
       .default('https://openrouter.ai/api/v1'),
   ),
-  /** Модель для «сильных» шагов (write, fact-check). Значение — id OpenRouter. */
+  /**
+   * Модель для «сильных» шагов (write, fact-check). Значение — id OpenRouter.
+   * Рабочая бесплатная модель (`baidu/ernie-5.5-flash-preview:free`) зафиксирована
+   * в `.env.example`/`.env`; запасная — `recursive/flint-v1.0:free`.
+   */
   OPENROUTER_MODEL_STRONG: z.preprocess(emptyToUndefined, z.string().optional()),
-  /** Модель для «дешёвых» шагов (crawl, research, meta, internal-links). */
+  /**
+   * Модель для «дешёвых» шагов (crawl, research, meta, internal-links).
+   * Рабочая бесплатная модель (`particle-ai/particle-1:free`) зафиксирована
+   * в `.env.example`/`.env`; запасная — `nvidia/nemotron-3.5-super-vl:free`.
+   */
   OPENROUTER_MODEL_FAST: z.preprocess(emptyToUndefined, z.string().optional()),
 
   // --- Генерация изображений (обложки) ---

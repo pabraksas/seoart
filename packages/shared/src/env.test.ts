@@ -87,6 +87,7 @@ describe('parseEnv', () => {
   it('ключи провайдеров опциональны, а базы URL и хранилища имеют defaults', () => {
     const env = parseEnv(validEnv());
 
+    expect(env.LLM_PROVIDER).toBe('openrouter');
     expect(env.OPENROUTER_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.OPENROUTER_MODEL_STRONG).toBeUndefined();
@@ -132,5 +133,34 @@ describe('parseEnv', () => {
     expect(envError({ ...validEnv(), OPENROUTER_BASE_URL: 'openrouter.ai' })).toContain(
       'OPENROUTER_BASE_URL: ожидался URL',
     );
+  });
+
+  it('LLM_PROVIDER по умолчанию openrouter, пустая строка — тоже дефолт', () => {
+    expect(parseEnv({ ...validEnv(), LLM_PROVIDER: 'openrouter' }).LLM_PROVIDER).toBe('openrouter');
+    expect(parseEnv({ ...validEnv(), LLM_PROVIDER: '' }).LLM_PROVIDER).toBe('openrouter');
+    expect(parseEnv({ ...validEnv(), LLM_PROVIDER: '   ' }).LLM_PROVIDER).toBe('openrouter');
+  });
+
+  it('неизвестный LLM_PROVIDER отклоняет окружение с подсказкой', () => {
+    expect(envError({ ...validEnv(), LLM_PROVIDER: 'anthropic' })).toContain(
+      'LLM_PROVIDER: пока поддерживается только openrouter',
+    );
+  });
+
+  it('модели из .env читаются без ключей провайдера', () => {
+    const env = parseEnv({
+      ...validEnv(),
+      LLM_PROVIDER: 'openrouter',
+      OPENROUTER_API_KEY: '',
+      OPENAI_API_KEY: '',
+      OPENROUTER_MODEL_STRONG: 'baidu/ernie-5.5-flash-preview:free',
+      OPENROUTER_MODEL_FAST: 'particle-ai/particle-1:free',
+    });
+
+    expect(env.LLM_PROVIDER).toBe('openrouter');
+    expect(env.OPENROUTER_API_KEY).toBeUndefined();
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.OPENROUTER_MODEL_STRONG).toBe('baidu/ernie-5.5-flash-preview:free');
+    expect(env.OPENROUTER_MODEL_FAST).toBe('particle-ai/particle-1:free');
   });
 });
