@@ -6,11 +6,19 @@
  * названию продукта, результаты DDG по теме сайта. Всё дедуплицируется
  * по нормализованной фразе, существующие заголовки отсекаются.
  *
- * Чистая функция: нет сети внутри (сеть только в вызове `deps.ser.search`
+ * Выдача — источник ДОПОЛНИТЕЛЬНЫЙ: бесплатные источники (Bing, DDG) на живом
+ * прогоне отдают пустую страницу, капчу или 502, а страницы сайта и подсказки
+ * никуда не деваются. Поэтому сбой `deps.serp.search` и пустая выдача не
+ * роняют сбор: `fromSerp` отдаёт пустой список. Подсказки (`deps.suggest`) —
+ * тот же бесплатный HTTP-скрейпинг и капризны не меньше, поэтому они
+ * best-effort на тех же правах. Шаг падает только когда кандидатов нет
+ * вообще: пусты и страницы, и подсказки, и выдача (см. `assertNonEmpty`).
+ *
+ * Чистая функция: нет сети внутри (сеть только в вызове `deps.serp.search`
  * и `deps.suggest.suggestions`), нет БД.
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, isAppError } from '@seobot/shared';
 import type { SerpResult } from '../serp';
 import { normalizePhrase, phraseWordCount } from './normalize';
 import type { IdeationContext, IdeationDeps, IdeaCandidate } from './types';
@@ -30,6 +38,63 @@ export interface RawCandidate {
 /** Сколько слов — нормальный диапазон для SEO-фразы. */
 const MIN_WORDS = 2;
 const MAX_WORDS = 6;
+
+/** Сколько строк выдачи просить у одного запроса. */
+const SERP_LIMIT = 10;
+
+/** Сколько подсказок просить у одного запроса. */
+const SUGGEST_LIMIT = 10;
+
+/** Внешний источник кандидатов, кроме страниц сайта: у обоих свой HTTP. */
+type ExternalSource = 'serp' | 'suggest';
+
+/**
+ * Что можно подстроить точечно, не меняя контракт кандидатов.
+ */
+export interface CollectOptions {
+  /**
+   * Внешний источник (выдача или подсказки) ничего не дал — бросил ошибку или
+   * вернул пустой список. Сбор при этом продолжается: колбэк нужен только для
+   * журнала, чтобы вызывающий код видел, какой источник молчит и по какому
+   * запросу.
+   */
+  readonly onSourceMiss?: (info: {
+    readonly source: ExternalSource;
+    readonly query: string;
+    readonly reason: string;
+  }) => void;
+}
+
+/** Список без повторов, порядок сохраняется. */
+function unique(values: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (trimmed === '' || out.includes(trimmed)) {
+      continue;
+    }
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Ошибка внешнего источника НЕ фатальна: фразу для идеи можно взять из
+ * страниц сайта или из подсказок. Не терпим только `internal_error` — это наш
+ * баг (например, fallback-цепочка выдачи собрана без источников), прятать его
+ * за «всё хорошо» нельзя.
+ */
+function isFatalSourceError(error: unknown): boolean {
+  return isAppError(error) && error.code === 'internal_error';
+}
+
+/** Причина сбоя для журнала: код ошибки, а не сообщение провайдера. */
+function sourceFailureReason(error: unknown): string {
+  if (isAppError(error)) {
+    return error.code;
+  }
+  return error instanceof Error ? error.name : 'unknown';
+}
 
 /**
  * Кандидаты из crawl-страниц: заголовки и описания.
@@ -69,56 +134,44 @@ function fromCrawl(ctx: IdeationContext): RawCandidate[] {
   return out;
 }
 
-/** Кандидаты из Google Suggest: подсказки по заглавию проекта. */
-async function fromSuggest(ctx: IdeationContext, deps: IdeationDeps): Promise<RawCandidate[]> {
+/**
+ * Кандидаты из Google Suggest: подсказки по заглавию проекта.
+ *
+ * Best-effort: подсказки — публичный эндпоинт без ключа, он так же доступен
+ * не всегда, как и выдача. Каждый из двух запросов (по названию проекта и по
+ * слову из него) живёт независимо: не ответил один — берём то, что дал
+ * другой; не ответили оба — кандидаты всё равно останутся из crawl.
+ */
+async function fromSuggest(
+  ctx: IdeationContext,
+  deps: IdeationDeps,
+  onMiss?: CollectOptions['onSourceMiss'],
+): Promise<RawCandidate[]> {
   // По заглавию проекта: это даёт варианты «как выбрать X», «X цена» и пр.
-  const byTitle = await deps.suggest.suggestions(ctx.projectName, 10);
   // По слову из названия продукта: берём первое содержательное слово.
   const productWord = ctx.projectName
     .split(/\s+/)
     .map((w) => w.trim())
     .find((w) => w.length >= 3 && !/^\d+$/.test(w)) ?? ctx.projectName;
-  const byProduct = await deps.suggest.suggestions(productWord, 10);
 
   const out: RawCandidate[] = [];
-  for (const phrase of [...byTitle, ...byProduct]) {
-    if (typeof phrase !== 'string' || phrase.trim() === '') {
+  for (const query of unique([ctx.projectName, productWord])) {
+    let phrases: string[];
+    try {
+      phrases = await deps.suggest.suggestions(query, SUGGEST_LIMIT);
+    } catch (error: unknown) {
+      if (isFatalSourceError(error)) {
+        throw error;
+      }
+      onMiss?.({ source: 'suggest', query, reason: sourceFailureReason(error) });
       continue;
     }
-    const normalized = normalizePhrase(phrase, ctx.language);
-    if (normalized === '') {
-      continue;
-    }
-    const existing = out.find((c) => c.normalized === normalized);
-    if (existing !== undefined) {
-      existing.occurrences += 1;
-    } else {
-      out.push({
-        phrase: phrase.trim(),
-        normalized,
-        occurrences: 1,
-        inKeyPage: false,
-        sources: new Set<IdeaCandidate['source']>(['suggest']),
-      });
-    }
-  }
-  return out;
-}
 
-/** Кандидаты из выдачи DDG: заголовки и сниппеты. */
-async function fromSerp(ctx: IdeationContext, deps: IdeationDeps): Promise<RawCandidate[]> {
-  // Запрос по теме сайта: домен + название проекта.
-  const host = ctx.siteUrl.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-  const query = `${host} ${ctx.projectName}`;
-  const results: SerpResult[] = await deps.serp.search(query, 10);
-
-  const out: RawCandidate[] = [];
-  for (const result of results) {
-    for (const text of [result.title, result.snippet]) {
-      if (typeof text !== 'string' || text.trim() === '') {
+    for (const phrase of phrases) {
+      if (typeof phrase !== 'string' || phrase.trim() === '') {
         continue;
       }
-      const normalized = normalizePhrase(text, ctx.language);
+      const normalized = normalizePhrase(phrase, ctx.language);
       if (normalized === '') {
         continue;
       }
@@ -127,15 +180,91 @@ async function fromSerp(ctx: IdeationContext, deps: IdeationDeps): Promise<RawCa
         existing.occurrences += 1;
       } else {
         out.push({
-          phrase: text.trim(),
+          phrase: phrase.trim(),
           normalized,
           occurrences: 1,
           inKeyPage: false,
-          sources: new Set<IdeaCandidate['source']>(['ddg']),
+          sources: new Set<IdeaCandidate['source']>(['suggest']),
         });
       }
     }
   }
+  return out;
+}
+
+/**
+ * Поисковые запросы к выдаче по порядку: сначала узкий (домен + название
+ * проекта), затем широкий (только название проекта).
+ *
+ * Узкий запрос точнее, но на новом или малоизвестном сайте отдаёт пустую
+ * выдачу — домен ещё не в индексе. Широкий по названию остаётся шансом
+ * найти обзоры и упоминания. Дублей нет: если домен не извлёкся или название
+ * пустое, в списке остаётся один запрос.
+ */
+export function serpQueries(ctx: IdeationContext): string[] {
+  const host = ctx.siteUrl.replace(/^https?:\/\//, '').replace(/\/.*$/, '').trim();
+  const name = ctx.projectName.trim();
+  return unique([host === '' ? name : `${host} ${name}`, name]);
+}
+
+/**
+ * Кандидаты из выдачи: заголовки и сниппеты. Best-effort по построению —
+ * пустой список возвращается, когда источники ничего не отдали.
+ *
+ * Запросы идут по порядку из `serpQueries` и останавливаются на первом
+ * непустом ответе: при нормальной выдаче это один вызов, второго запроса
+ * нет. Ошибка источника не прерывает цикл — это такой же «ничего не дал».
+ */
+async function fromSerp(
+  ctx: IdeationContext,
+  deps: IdeationDeps,
+  onMiss?: CollectOptions['onSourceMiss'],
+): Promise<RawCandidate[]> {
+  const out: RawCandidate[] = [];
+
+  for (const query of serpQueries(ctx)) {
+    let results: SerpResult[];
+    try {
+      results = await deps.serp.search(query, SERP_LIMIT);
+    } catch (error: unknown) {
+      if (isFatalSourceError(error)) {
+        throw error;
+      }
+      onMiss?.({ source: 'serp', query, reason: sourceFailureReason(error) });
+      continue;
+    }
+
+    if (results.length === 0) {
+      onMiss?.({ source: 'serp', query, reason: 'empty' });
+      continue;
+    }
+
+    for (const result of results) {
+      for (const text of [result.title, result.snippet]) {
+        if (typeof text !== 'string' || text.trim() === '') {
+          continue;
+        }
+        const normalized = normalizePhrase(text, ctx.language);
+        if (normalized === '') {
+          continue;
+        }
+        const existing = out.find((c) => c.normalized === normalized);
+        if (existing !== undefined) {
+          existing.occurrences += 1;
+        } else {
+          out.push({
+            phrase: text.trim(),
+            normalized,
+            occurrences: 1,
+            inKeyPage: false,
+            sources: new Set<IdeaCandidate['source']>(['ddg']),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
   return out;
 }
 
@@ -164,17 +293,19 @@ function merge(raw: RawCandidate[]): RawCandidate[] {
  * Собрать кандидатов и отфильтровать: дубли, слишком короткие/длинные фразы,
  * уже существующие заголовки.
  *
- * @throws AppError `validation_error`, если в контексте нет ни одного
- * кандидата (пустой crawl + пустые источники).
+ * Выдача — источник дополнительный: её сбой или пустой ответ не ошибка, а
+ * «одного источника нет». Кандидатов может не быть только если пусты все три
+ * источника — тогда бросается `validation_error` (см. `assertNonEmpty`).
  */
 export async function collectCandidates(
   ctx: IdeationContext,
   deps: IdeationDeps,
+  options: CollectOptions = {},
 ): Promise<RawCandidate[]> {
   const [crawl, suggest, serp] = await Promise.all([
     fromCrawl(ctx),
-    fromSuggest(ctx, deps),
-    fromSerp(ctx, deps),
+    fromSuggest(ctx, deps, options.onSourceMiss),
+    fromSerp(ctx, deps, options.onSourceMiss),
   ]);
   const merged = merge([...crawl, ...suggest, ...serp]);
 
@@ -195,13 +326,19 @@ export async function collectCandidates(
 }
 
 /**
- * Ошибка, если кандидатов нет вообще: crawl пустой, suggest пустой,
- * выдача пуста. Воркер решит, повторять ли шаг.
+ * Ошибка, если кандидатов нет вообще: crawl пустой, suggest пустой и выдача
+ * ничего не дала. Воркер решит, повторять ли шаг.
+ *
+ * Сбой самой выдачи здесь не при чём: он кандидатов не отменяет, а только
+ * сужает источники (см. `fromSerp`).
  */
 export function assertNonEmpty(candidates: readonly RawCandidate[]): void {
   if (candidates.length === 0) {
     throw new AppError('validation_error', 'Кандидатов для генерации идей нет', {
-      details: { hint: 'crawl.pages пуст, или все фразы отфильтрованы' },
+      details: {
+        reason: 'no_candidates',
+        hint: 'crawl.pages пуст, подсказки пусты и выдача ничего не дала, либо все фразы отфильтрованы',
+      },
     });
   }
 }
