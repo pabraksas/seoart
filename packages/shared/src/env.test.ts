@@ -163,4 +163,23 @@ describe('parseEnv', () => {
     expect(env.OPENROUTER_MODEL_STRONG).toBe('baidu/ernie-5.5-flash-preview:free');
     expect(env.OPENROUTER_MODEL_FAST).toBe('particle-ai/particle-1:free');
   });
+
+  it('список fallback-моделей по умолчанию — проверенные бесплатные id', () => {
+    const expected = ['recursive/flint-v1.0:free', 'nvidia/nemotron-3.5-super-vl:free'];
+
+    expect(parseEnv(validEnv()).OPENROUTER_MODEL_FALLBACKS).toEqual(expected);
+    // Пустая строка — «не задано» (общее соглашение .env), то есть тот же дефолт.
+    expect(parseEnv({ ...validEnv(), OPENROUTER_MODEL_FALLBACKS: '' }).OPENROUTER_MODEL_FALLBACKS).toEqual(
+      expected,
+    );
+  });
+
+  it('список fallback-моделей режется по запятым, пробелы и пустые элементы отбрасываются', () => {
+    const env = parseEnv({
+      ...validEnv(),
+      OPENROUTER_MODEL_FALLBACKS: ' a/one:free ,, b/two:free , ',
+    });
+
+    expect(env.OPENROUTER_MODEL_FALLBACKS).toEqual(['a/one:free', 'b/two:free']);
+  });
 });

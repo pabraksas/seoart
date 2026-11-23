@@ -15,7 +15,7 @@
  * поэтому ответы и ошибки проверяются без интернета и без ключа.
  */
 
-import { AppError, getEnv, type Env } from '@seobot/shared';
+import { AppError, getEnv, isAppError, type Env } from '@seobot/shared';
 import {
   DEFAULT_PRICING,
   estimateCostUsd,
@@ -27,6 +27,13 @@ import {
 
 /** Сколько ждать ответ генерации: сильная модель на 2500 слов пишет минуты. */
 export const DEFAULT_LLM_TIMEOUT_MS = 120_000;
+
+/**
+ * Максимум вызовов на один запрос: основная модель + 2 запасные. Больше —
+ * прогон тратит время очереди на заведомо занятый пул, а статья всё равно
+ * упадёт с той же ошибкой.
+ */
+const MAX_MODEL_ATTEMPTS = 3;
 
 /** Алиасы моделей: шаг пайплайна просит «сильную» или «дешёвую», а не id. */
 export const MODEL_ALIASES = ['strong', 'fast'] as const;
@@ -129,6 +136,12 @@ export interface OpenRouterOptions {
   /** По умолчанию — OPENROUTER_MODEL_STRONG / OPENROUTER_MODEL_FAST. */
   readonly strongModel?: string;
   readonly fastModel?: string;
+  /**
+   * Запасные модели для 429 — по умолчанию OPENROUTER_MODEL_FALLBACKS.
+   * Цепочка попыток: [запрошенная модель, ...запасные], но не больше
+   * `MAX_MODEL_ATTEMPTS` вызовов всего.
+   */
+  readonly fallbackModels?: readonly string[];
   /** Таблица цен для fallback-оценки, когда роутер не назвал свою стоимость. */
   readonly pricing?: PricingTable;
   /** Цена для моделей вне таблицы. */
@@ -374,6 +387,25 @@ function mapHttpError(status: number, body: string): AppError {
   });
 }
 
+/**
+ * Повторять на запасных моделях имеет смысл только при 429: это общий лимит
+ * пула, а не проблема запроса. Код `rate_limited` выше ставит ровно HTTP 429,
+ * остальные ошибки (ключ, 5xx, сеть) остаются без переключения модели.
+ */
+function isRateLimit(error: unknown): boolean {
+  return isAppError(error) && error.code === 'rate_limited';
+}
+
+/**
+ * Переключение модели видно в журнале прогона: по какой модели уперлись
+ * в лимит и на какую ушли. Ключа здесь нет и быть не может — только id моделей.
+ */
+function logModelFallback(from: string, to: string, attempt: number): void {
+  console.warn(
+    `[openrouter] 429 от ${from}, повтор на ${to} (вызов ${attempt + 1} из ${MAX_MODEL_ATTEMPTS})`,
+  );
+}
+
 /** Значение из явной опции, иначе из окружения. Env не читаем вовсе, если опция задана. */
 function resolveOption<T>(explicit: T | undefined, fromEnv: (env: Env) => T | undefined): T | undefined {
   if (explicit !== undefined) {
@@ -396,7 +428,12 @@ export function createOpenRouterProvider(options: OpenRouterOptions = {}): LlmPr
   const pricing = options.pricing ?? DEFAULT_PRICING;
   const fallbackPrice = options.fallbackPrice ?? FALLBACK_PRICE;
 
-  function settings(): { apiKey: string; chatUrl: string; choices: ModelChoices } {
+  function settings(): {
+    apiKey: string;
+    chatUrl: string;
+    choices: ModelChoices;
+    fallbackModels: readonly string[];
+  } {
     const apiKey = resolveOption(options.apiKey, (env) => env.OPENROUTER_API_KEY);
     if (apiKey === undefined || apiKey.trim() === '') {
       throw new AppError('internal_error', 'Провайдер OpenRouter не настроен: задан пустой ключ', {
@@ -410,8 +447,16 @@ export function createOpenRouterProvider(options: OpenRouterOptions = {}): LlmPr
       strong: resolveOption(options.strongModel, (env) => env.OPENROUTER_MODEL_STRONG),
       fast: resolveOption(options.fastModel, (env) => env.OPENROUTER_MODEL_FAST),
     };
+    // Схема окружения выдаёт default всегда, когда переменную не задали.
+    const fallbackModels =
+      resolveOption(options.fallbackModels, (env) => env.OPENROUTER_MODEL_FALLBACKS) ?? [];
     // Хвостовой слэш: иначе склеится `//chat/completions`.
-    return { apiKey, chatUrl: `${baseUrl.replace(/\/+$/, '')}/chat/completions`, choices };
+    return {
+      apiKey,
+      chatUrl: `${baseUrl.replace(/\/+$/, '')}/chat/completions`,
+      choices,
+      fallbackModels,
+    };
   }
 
   async function complete(
@@ -446,10 +491,28 @@ export function createOpenRouterProvider(options: OpenRouterOptions = {}): LlmPr
   }
 
   async function run(request: LlmRequest, jsonMode: boolean): Promise<ParsedCompletion> {
-    const { choices } = settings();
-    const model = resolveModelName(request.model, choices);
-    const raw = await complete(buildRequestBody(request, model, { jsonMode }), request.signal);
-    return parseCompletionResponse(raw, { model, table: pricing, fallback: fallbackPrice });
+    const { choices, fallbackModels } = settings();
+    const primary = resolveModelName(request.model, choices);
+    // Цепочка: [запрошенная модель, ...запасные], не больше MAX_MODEL_ATTEMPTS вызовов.
+    const chain = [primary, ...fallbackModels].slice(0, MAX_MODEL_ATTEMPTS);
+
+    for (const [index, model] of chain.entries()) {
+      const next = chain[index + 1];
+      try {
+        const raw = await complete(buildRequestBody(request, model, { jsonMode }), request.signal);
+        // id модели из ответа важнее (роутер мог подставить свою); если его нет —
+        // та модель, которой реально отвечали на этой попытке, а не первая в цепочке.
+        return parseCompletionResponse(raw, { model, table: pricing, fallback: fallbackPrice });
+      } catch (error) {
+        if (!isRateLimit(error) || next === undefined) {
+          throw error;
+        }
+        logModelFallback(model, next, index);
+      }
+    }
+    // Недостижимо: в цепочке минимум основная модель, а последняя попытка
+    // всегда возвращает ответ или бросает ошибку. Перестраховка для исчерпываемости.
+    throw new AppError('internal_error', 'Цепочка моделей пуста');
   }
 
   return {

@@ -1,5 +1,5 @@
 import { AppError, isAppError } from '@seobot/shared';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   buildRequestBody,
@@ -52,6 +52,8 @@ const baseOptions = {
   baseUrl: 'https://openrouter.ai/api/v1',
   strongModel: 'anthropic/claude-sonnet-4.5',
   fastModel: 'google/gemini-2.5-flash',
+  // Запасные модели задаём явно: юнит-тесты не должны зависеть от .env.
+  fallbackModels: ['fallback/one:free', 'fallback/two:free'],
 };
 
 describe('resolveModelName', () => {
@@ -424,5 +426,151 @@ describe('generateStructured', () => {
     );
 
     expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({ response_format: { type: 'json_object' } });
+  });
+});
+
+/** id модели, с которым реально ушёл запрос. */
+const modelOf = (init: LlmFetchInit | undefined): string =>
+  String(JSON.parse(String(init?.body)).model);
+
+describe('429: повтор на запасной модели', () => {
+  it('429 → успех на первом fallback: второй запрос уходит следующей моделью цепочки', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      { body: completionBody('Готово с fallback', 1200, 300) },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(modelOf(calls[0]?.init)).toBe('anthropic/claude-sonnet-4.5');
+    expect(modelOf(calls[1]?.init)).toBe('fallback/one:free');
+    expect(result.text).toBe('Готово с fallback');
+    expect(result.usage).toEqual(
+      expect.objectContaining({ promptTokens: 1200, completionTokens: 300 }),
+    );
+  });
+
+  it('429 → 429 → успех на втором fallback: обход идёт по порядку', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      { status: 429, body: 'still slow' },
+      { body: completionBody('ok') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(calls.map((call) => modelOf(call.init))).toEqual([
+      'anthropic/claude-sonnet-4.5',
+      'fallback/one:free',
+      'fallback/two:free',
+    ]);
+    expect(result.text).toBe('ok');
+  });
+
+  it('все попытки 429 → AppError rate_limited, вызовов ровно 3', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ status: 429, body: 'slow down' }]);
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' }),
+    ).rejects.toMatchObject({ code: 'rate_limited' });
+
+    expect(calls).toHaveLength(3);
+  });
+
+  it('пустой список fallback: 429 остаётся единственной попыткой', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ status: 429, body: 'slow down' }]);
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fallbackModels: [], fetchImpl }).generate({
+        prompt: 'текст',
+      }),
+    ).rejects.toMatchObject({ code: 'rate_limited' });
+
+    expect(calls).toHaveLength(1);
+  });
+
+  it('401 не переключает модель: одна попытка, ошибка ключа', async () => {
+    const { fetchImpl, calls } = makeFetchStub([{ status: 401, body: 'invalid key' }]);
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' }),
+    ).rejects.toMatchObject({ code: 'unauthorized' });
+
+    expect(calls).toHaveLength(1);
+  });
+
+  it('сетевой сбой на основной модели не переключает: это не лимит провайдера', async () => {
+    let attempts = 0;
+    const fetchImpl: LlmFetch = async () => {
+      attempts += 1;
+      throw new Error('socket hang up');
+    };
+
+    await expect(
+      createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' }),
+    ).rejects.toMatchObject({ code: 'external_service_error' });
+
+    expect(attempts).toBe(1);
+  });
+
+  it('fallback без id модели в ответе: в результат попадает фактически использованная модель и её cost', async () => {
+    // Ответ без поля `model`, но с названным usage.cost = 0 (бесплатная модель).
+    const body = JSON.stringify({
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }],
+      usage: { prompt_tokens: 900, completion_tokens: 100, cost: 0 },
+    });
+    const { fetchImpl } = makeFetchStub([{ status: 429, body: 'slow down' }, { body }]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+    });
+
+    expect(result.model).toBe('fallback/one:free');
+    expect(result.usage).toEqual({ promptTokens: 900, completionTokens: 100, costUsd: 0 });
+  });
+
+  it('переключение видно в логе: имена моделей есть, ключа нет', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { fetchImpl } = makeFetchStub([
+        { status: 429, body: 'slow down' },
+        { body: completionBody('ok') },
+      ]);
+
+      await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({ prompt: 'текст' });
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = String(warn.mock.calls[0]?.[0] ?? '');
+      expect(line).toContain('anthropic/claude-sonnet-4.5');
+      expect(line).toContain('fallback/one:free');
+      expect(line).not.toContain('sk-or-test');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('structured тоже доезжает до fallback: json проходит схему со второй попытки', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      { body: completionBody('{"title":"Заголовок"}') },
+    ]);
+    const schema = { parse: (data: unknown) => data as { title: string } };
+
+    const result = await createOpenRouterProvider({
+      ...baseOptions,
+      fetchImpl,
+    }).generateStructured({ prompt: 'заголовок' }, schema);
+
+    expect(result.object).toEqual({ title: 'Заголовок' });
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(String(calls[1]?.init.body))).toMatchObject({
+      model: 'fallback/one:free',
+      response_format: { type: 'json_object' },
+    });
   });
 });

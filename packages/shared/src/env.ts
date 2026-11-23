@@ -94,6 +94,21 @@ const envSchema = z.object({
    * в `.env.example`/`.env`; запасная — `nvidia/nemotron-3.5-super-vl:free`.
    */
   OPENROUTER_MODEL_FAST: z.preprocess(emptyToUndefined, z.string().optional()),
+  /**
+   * Запасные модели на случай 429 (общий лимит пула провайдера): список через
+   * запятую, пустые элементы отбрасываются. Цепочка повторных попыток начинается
+   * с запрошенной модели, дальше эти идут по порядку. Пустая строка — «не задано»,
+   * то есть дефолтный список проверенных бесплатных моделей.
+   */
+  OPENROUTER_MODEL_FALLBACKS: z.preprocess(
+    (value) =>
+      typeof value === 'string' && value.trim() !== ''
+        ? value.split(',').map((item) => item.trim()).filter((item) => item !== '')
+        : undefined,
+    z
+      .array(z.string().min(1))
+      .default(['recursive/flint-v1.0:free', 'nvidia/nemotron-3.5-super-vl:free']),
+  ),
 
   // --- Генерация изображений (обложки) ---
   OPENAI_API_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
