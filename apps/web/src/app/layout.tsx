@@ -58,6 +58,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
               <Link href="/news" className="hover:text-neutral-900">
                 {dictionary.nav.news}
               </Link>
+              <Link href="/faq" className="hover:text-neutral-900">
+                {dictionary.nav.faq}
+              </Link>
             </nav>
             <div className="flex flex-wrap items-center gap-3">
               <LocaleSwitcher dictionary={dictionary} active={locale} />
@@ -83,6 +86,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
             <nav className="flex items-center gap-6">
               <Link href="/tools" className="hover:text-neutral-900">
                 {dictionary.footer.tools}
+              </Link>
+              <Link href="/faq" className="hover:text-neutral-900">
+                {dictionary.footer.faq}
               </Link>
               <Link href="/terms" className="hover:text-neutral-900">
                 {dictionary.footer.terms}

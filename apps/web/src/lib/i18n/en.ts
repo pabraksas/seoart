@@ -30,6 +30,7 @@ export const en = {
     pricing: 'Pricing',
     blog: 'Blog',
     news: 'News',
+    faq: 'FAQ',
     login: 'Log in',
     register: 'Create account',
     logout: 'Log out',
@@ -64,6 +65,231 @@ export const en = {
         text: 'Finished articles come back with a slug, headings, tables and internal links. Pull them over REST and publish where you like.',
       },
     ],
+
+    /**
+     * Полоса «в цифрах». Первые три значения — свойства продукта, которые
+     * можно проверить по коду: один URL в форме добавления сайта, восемь шагов
+     * `PIPELINE_STEPS` (packages/agents/src/pipeline/types.ts) и один кредит за
+     * генерацию с возвратом при провале. Выдуманного «+38 % трафика» тут нет.
+     */
+    stats: {
+      heading: 'What you actually sign up for',
+      items: [
+        {
+          value: '1',
+          label: 'URL instead of a brief: the agent reads the site itself',
+        },
+        {
+          value: '8',
+          label: 'steps per article — crawl, research, outline, write, fact-check, links, cover, meta',
+        },
+        {
+          value: '1',
+          label: 'credit per finished article, returned if the run fails',
+        },
+      ],
+      /**
+       * Подпись четвёртого числа, которое подставляет страница: реальное
+       * количество готовых статей в нашей базе (тот же запрос, что у `/blog`).
+       */
+      articlesLabel: 'finished articles from our own agent that you can read here right now',
+    },
+
+    features: {
+      heading: 'What the agent does on every run',
+      subheading:
+        'One generation is eight deliberate steps, not one prompt. Each one leaves an artifact you can look at in the dashboard.',
+      items: [
+        {
+          title: 'Research before writing',
+          text: 'The crawl reads your real pages and research adds the questions people actually search for. Topics come out of that mix, not out of a keyword spreadsheet you paste in.',
+        },
+        {
+          title: 'An ordered plan',
+          text: 'Every idea carries the question it answers and a place in the queue, so the next article builds on the ones published before it instead of repeating them.',
+        },
+        {
+          title: 'A fact-check pass',
+          text: 'After the draft, a separate pass replaces claims it cannot support and keeps only citations whose address the agent really fetched. What survives becomes a Sources block at the end.',
+        },
+        {
+          title: 'Internal links',
+          text: 'A dedicated step inserts links to pages the crawler found on your site, skips the article itself and caps how many go into one text.',
+        },
+        {
+          title: 'Ready-to-render text',
+          text: 'You get markdown and HTML with headings, tables and lists, plus meta title and description and a reading time. A cover image is generated when image generation is enabled.',
+        },
+        {
+          title: 'Delivery over API',
+          text: 'Create a key in Settings, call the articles endpoint, take the JSON. Keys are shown once, remember when they were last used and can be revoked.',
+        },
+      ],
+    },
+
+    /**
+     * Куда контент доезжает. Честно: работает сегодня только pull API,
+     * адаптеры CMS — дорожная карта (этап P3 плана parity), поэтому у блока
+     * есть сноска.
+     */
+    integrations: {
+      heading: 'Where the articles land',
+      subheading:
+        'The pipeline always hands the text over the same way; publishing into a specific system is an adapter on top of it.',
+      items: [
+        {
+          title: 'Any site — REST API',
+          text: 'Works today. GET the list or one article by slug with an API key, then publish where you like.',
+        },
+        { title: 'WordPress', text: 'Planned adapter: push the article with its slug, meta fields and cover.' },
+        { title: 'Ghost', text: 'Planned adapter: publish straight into a Ghost collection.' },
+        { title: 'Webflow', text: 'Planned adapter: write into your CMS collection items.' },
+        { title: 'Shopify', text: 'Planned adapter: blog articles for a Shopify store.' },
+        { title: 'Notion', text: 'Planned adapter: pages and databases as a draft destination.' },
+        { title: 'HubSpot', text: 'Planned adapter: blog posts in the HubSpot CMS.' },
+        { title: 'Framer', text: 'Planned adapter: published Framer blog pages.' },
+        { title: 'Wix', text: 'Planned adapter: blog posts through the Wix content API.' },
+      ],
+      note: 'Until an adapter for your CMS is live, the API payload already carries everything an editor needs: slug, title, meta title and description, HTML, markdown and publication date.',
+    },
+
+    languages: {
+      heading: 'Languages',
+      text: 'You choose the content language when you add a site, and the whole pipeline writes in it. The interface switches with one click in the header and remembers the choice.',
+      items: [
+        {
+          title: 'English',
+          text: 'Headings, tables, sources and meta description in English.',
+        },
+        {
+          title: 'Russian',
+          text: 'The same pipeline in Russian, including the dates and reading-time labels on this site.',
+        },
+      ],
+      note: 'More content languages are on the roadmap. We would rather ship two properly than fifty badly, so we only promise the ones that work today.',
+    },
+
+    examples: {
+      heading: 'Articles our own agent wrote',
+      subheading:
+        'This blog runs on the same pipeline we sell: a topic from the plan, a draft, a fact-check, internal links and sources. Nothing here was typed by hand as a demo.',
+      cta: 'Read the blog',
+      newsCta: 'See the freshest',
+      empty: 'The agent has not published anything yet — finished articles will appear in this section as soon as they are ready.',
+    },
+
+    faqTeaser: {
+      heading: 'The questions we get asked',
+      text: 'How much the agent does alone, what you approve before it goes live, how credits are spent, which languages it writes in — and what we have not built yet.',
+      topics: ['Autonomy and control', 'Credits and account', 'Publishing, API and CMS'],
+      cta: 'Open the FAQ',
+    },
+
+    finalCta: {
+      heading: 'Start with one article',
+      text: 'One URL, one credit, no card: the trial goes through the same pipeline as a paid run, from crawl to the API response.',
+      /** У авторизованного первая кнопка ведёт в кабинет — подпись берётся из `openDashboard`. */
+      primary: 'See pricing',
+      secondary: 'Read the examples',
+    },
+  },
+
+  faq: {
+    heading: 'FAQ',
+    subheading:
+      'Straight answers about how autonomous the agent is, what stays under your control, how credits work and what we have not built yet.',
+    groups: [
+      {
+        title: 'Autonomy and control',
+        items: [
+          {
+            q: 'How much does the agent do without me?',
+            a: 'It crawls the site, keeps the content plan, writes the article and runs its own checks. What it does not decide is whether the text goes live: a project runs either in review mode, where you approve each article in the dashboard, or in autopilot, where a finished article is published on the schedule you set. New projects start in review mode.',
+          },
+          {
+            q: 'Can an article reach my site without my approval?',
+            a: 'In review mode, no. The public API returns only articles marked ready or published, so drafts, articles waiting for review and failed runs are simply invisible to your integration. Approval is a button in the dashboard.',
+          },
+          {
+            q: 'What happens when a generation fails?',
+            a: 'The worker retries the run, and when the last attempt fails too the article is marked failed and the credit goes back to your balance. Every step is recorded with its cost, so you can see where the run stopped.',
+          },
+          {
+            q: 'Can I edit the text or move the publication date?',
+            a: 'You get markdown and HTML, so editing happens in your own CMS after you pull the article. A built-in editor with versions and date editing is on our roadmap; today the API gives you the text, the slug, the meta fields and the date as they are stored.',
+          },
+        ],
+      },
+      {
+        title: 'Quality and facts',
+        items: [
+          {
+            q: 'How do you keep articles factual?',
+            a: 'A separate pass re-reads the draft against the sources the agent actually fetched: claims it cannot support are rewritten, and a citation is dropped if the address was not in that list. The remaining sources become a Sources block at the end of the article.',
+          },
+          {
+            q: 'Will the text read like generic boilerplate?',
+            a: 'The plan is built from your own pages, and the outline and writing steps run on a stronger model than the technical ones, so the text is anchored in what your site actually offers. We still recommend a human look before publishing: we promise a solid draft, not a ranking.',
+          },
+          {
+            q: 'Does it work in a regulated niche?',
+            a: 'The agent can write about any public site, but it does not know your compliance rules. For medical, financial and legal topics keep the project in review mode and let a specialist sign the text.',
+          },
+        ],
+      },
+      {
+        title: 'Languages',
+        items: [
+          {
+            q: 'Which languages does the agent write in?',
+            a: 'English and Russian today, chosen per site when you add it; the whole pipeline, including meta fields and the Sources heading, writes in that language. More languages are planned, and we only advertise the ones that work.',
+          },
+          {
+            q: 'Which language is the interface in?',
+            a: 'Both the dashboard and this site come in English and Russian. The switch sits in the header, the choice is kept in a cookie for a year, and ?lang=en or ?lang=ru overrides it for a single request.',
+          },
+        ],
+      },
+      {
+        title: 'Publishing, API and CMS',
+        items: [
+          {
+            q: 'How do I take the articles?',
+            a: 'Over REST. Create a key under Settings → API keys and call GET /api/v1/articles with it; one article is also available by its slug. The response carries the slug, title, meta title and description, HTML, markdown, reading time and publication date.',
+          },
+          {
+            q: 'Do you publish straight into WordPress or Ghost?',
+            a: 'Not yet. Delivery today is the pull API, and CMS adapters are added one by one. Until yours is live, take the article through the API and publish it there — the payload already has everything an editor needs.',
+          },
+          {
+            q: 'How do internal links work?',
+            a: 'The crawler keeps a list of your site pages, and a dedicated step inserts links to the relevant ones into the finished text. The article never links to itself, the number of links per article is capped, and if the crawl found too few pages the article is left without internal links.',
+          },
+          {
+            q: 'Is there a webhook so I do not have to poll?',
+            a: 'Not yet: outbound webhooks and their delivery log are the next thing we are building around the API. Today you poll the articles endpoint.',
+          },
+        ],
+      },
+      {
+        title: 'Credits and account',
+        items: [
+          {
+            q: 'How are credits spent?',
+            a: 'Starting one generation spends one credit, whatever the length of the article or the number of steps it took. A failed generation returns it. Credits do not roll over between periods; the monthly numbers are on the pricing page.',
+          },
+          {
+            q: 'Do I need a card to try it?',
+            a: 'No. Registration gives you a trial article: the agent crawls your site, drafts the plan and writes one piece you can pull through the API.',
+          },
+          {
+            q: 'What stays mine if I stop paying?',
+            a: 'Everything you have already published on your site stays there and stays yours. What we keep and what we delete when an account closes is written out in the privacy policy and the terms.',
+          },
+        ],
+      },
+    ],
+    backHome: 'Back to the home page',
   },
 
   pricing: {
@@ -133,6 +359,12 @@ export const en = {
     privacy: 'Privacy',
     /** Страницу бесплатных инструментов делает параллельная задача (план P1). */
     tools: 'Free tools',
+    faq: 'FAQ',
+    /**
+     * Ссылки на `/referral` в подвале нет намеренно: страницу реферальной
+     * программы делает этап P5 плана parity, а битая ссылка в подвале хуже,
+     * чем отсутствующая.
+     */
   },
 
   /**
