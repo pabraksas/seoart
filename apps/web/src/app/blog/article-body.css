@@ -1,0 +1,171 @@
+/*
+ * Оформление HTML-тела статьи (`article_versions.html`).
+ *
+ * Импорт этого файла живёт в `article-view.tsx`, поэтому стили приходят вместе
+ * со страницей — и в `/blog/<slug>`, и в `/news/<slug>`.
+ *
+ * Почему обычный CSS, а не классы: HTML приходит из базы целым куском и
+ * вставляется через `dangerouslySetInnerHTML` — разметку добавляет наш же
+ * рендерер `markdownToHtml` (packages/agents/src/pipeline/markdownToHtml.ts),
+ * а не человек, поэтому повесить Tailwind-классы на каждый `<p>` негде.
+ *
+ * Значения — палитра neutral из Tailwind, та же, что у остальных страниц:
+ * text #171717/#404040/#525252, рамки #e5e5e5, подложки #fafafa. Светлая тема,
+ * тёмной здесь нет (color-scheme: light в globals.css).
+ */
+
+.article-body {
+  color: #404040;
+  font-size: 1.0625rem;
+  line-height: 1.75;
+}
+
+.article-body > :first-child {
+  margin-top: 0;
+}
+
+.article-body h1,
+.article-body h2,
+.article-body h3,
+.article-body h4 {
+  color: #171717;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  scroll-margin-top: 5rem;
+}
+
+.article-body h1 {
+  font-size: 1.75rem;
+  line-height: 2.25rem;
+  margin: 3rem 0 1rem;
+}
+
+.article-body h2 {
+  font-size: 1.5rem;
+  line-height: 2rem;
+  margin: 3rem 0 1rem;
+}
+
+.article-body h3 {
+  font-size: 1.25rem;
+  line-height: 1.75rem;
+  margin: 2.25rem 0 0.75rem;
+}
+
+.article-body h4 {
+  font-size: 1.125rem;
+  margin: 2rem 0 0.5rem;
+}
+
+.article-body p {
+  margin: 1.25rem 0;
+}
+
+.article-body ul,
+.article-body ol {
+  margin: 1.25rem 0;
+  padding-left: 1.5rem;
+}
+
+.article-body ul {
+  list-style: disc;
+}
+
+.article-body ol {
+  list-style: decimal;
+}
+
+.article-body li {
+  margin: 0.375rem 0;
+}
+
+.article-body li > ul,
+.article-body li > ol {
+  margin: 0.375rem 0;
+}
+
+.article-body a {
+  color: #171717;
+  text-decoration: underline;
+  text-underline-offset: 0.125em;
+}
+
+.article-body a:hover {
+  color: #525252;
+}
+
+.article-body strong {
+  color: #171717;
+  font-weight: 600;
+}
+
+.article-body blockquote {
+  border-left: 2px solid #e5e5e5;
+  color: #525252;
+  font-style: italic;
+  margin: 1.5rem 0;
+  padding-left: 1.25rem;
+}
+
+.article-body code {
+  background-color: #fafafa;
+  border: 1px solid #e5e5e5;
+  border-radius: 0.25rem;
+  font-size: 0.9375em;
+  padding: 0.125rem 0.375rem;
+}
+
+.article-body pre {
+  background-color: #fafafa;
+  border: 1px solid #e5e5e5;
+  border-radius: 0.75rem;
+  margin: 1.5rem 0;
+  overflow-x: auto;
+  padding: 1rem 1.25rem;
+}
+
+.article-body pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.article-body hr {
+  border-color: #e5e5e5;
+  margin: 2.5rem 0;
+}
+
+.article-body img {
+  border: 1px solid #e5e5e5;
+  border-radius: 0.75rem;
+  height: auto;
+  margin: 1.5rem 0;
+  max-width: 100%;
+}
+
+/* Таблицы: рендерер добавляет thead/tbody, sticky заголовок не нужен. */
+.article-body table {
+  border-collapse: collapse;
+  display: block;
+  margin: 1.5rem 0;
+  overflow-x: auto;
+  width: 100%;
+}
+
+.article-body th,
+.article-body td {
+  border: 1px solid #e5e5e5;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.article-body th {
+  background-color: #fafafa;
+  color: #171717;
+  font-weight: 600;
+}
+
+.article-body del {
+  color: #a3a3a3;
+}

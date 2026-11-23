@@ -28,6 +28,8 @@ export const en = {
     home: 'Home',
     dashboard: 'Dashboard',
     pricing: 'Pricing',
+    blog: 'Blog',
+    news: 'News',
     login: 'Log in',
     register: 'Create account',
     logout: 'Log out',
@@ -129,6 +131,78 @@ export const en = {
     rights: '© 2026 SEObot. All rights reserved.',
     terms: 'Terms',
     privacy: 'Privacy',
+    /** Страницу бесплатных инструментов делает параллельная задача (план P1). */
+    tools: 'Free tools',
+  },
+
+  /**
+   * Строки, которые нужны форматированию: названия месяцев и шаблон даты.
+   * Они в словаре, а не в коде, по двум причинам: человеческий текст живёт
+   * только в i18n, а вывод не зависит от полноты ICU (International Components
+   * for Unicode — библиотека локалей) в образе контейнера.
+   */
+  common: {
+    /** Двенадцать месяцев: индекс 0 — январь. */
+    months: [
+      'January',
+      'February',
+      'March',
+      'April',
+      'May',
+      'June',
+      'July',
+      'August',
+      'September',
+      'October',
+      'November',
+      'December',
+    ],
+    /** Шаблон даты публикации: токены `{{day}}`, `{{month}}`, `{{year}}`. */
+    dateFormat: '{{month}} {{day}}, {{year}}',
+    /** Подпись, когда даты нет или она не читается. */
+    noDate: '—',
+    /** Время чтения: токен `{{minutes}}`. */
+    readingTime: '{{minutes}} min read',
+    /** Подпись текущей страницы пагинации: «Page 2 / 5». */
+    pageLabel: 'Page',
+    /** Ссылка на страницу с более свежими статьями. */
+    pagePrevious: 'Previous',
+    /** Ссылка на страницу со старыми статьями. */
+    pageNext: 'Next',
+  },
+
+  blog: {
+    heading: 'Blog',
+    subheading:
+      'Articles our own agent wrote for real sites: how it picks a topic, checks the facts and lays out the text you publish through the API.',
+    empty: 'No finished articles here yet. The agent writes them on schedule — check back a little later.',
+    emptyCta: 'See how it works',
+    backToList: 'All articles',
+    notFoundHeading: 'Article not found',
+    notFoundText:
+      'This address has no finished article: it may still be a draft, or the link may be wrong.',
+    backHome: 'Back to the home page',
+    /** У текущей версии нет ни HTML, ни markdown — показывать нечего. */
+    noText: 'This version has no text yet: neither HTML nor markdown is stored.',
+  },
+
+  news: {
+    heading: 'News',
+    subheading: 'The freshest articles from our blog, newest first.',
+    empty: 'Nothing new yet. The first finished articles will appear here as soon as the agent publishes them.',
+    emptyCta: 'See how it works',
+    backToList: 'All news',
+    notFoundHeading: 'Article not found',
+    notFoundText:
+      'This address has no finished article: it may still be a draft, or the link may be wrong.',
+    backHome: 'Back to the home page',
+    /**
+     * Честная пометка под заголовком: отдельного типа «новость» в базе нет,
+     * раздел показывает самые свежие статьи блога (см. public-articles.ts).
+     */
+    note: 'Ten most recent articles — the database has no separate news type yet.',
+    /** У текущей версии нет ни HTML, ни markdown — показывать нечего. */
+    noText: 'This version has no text yet: neither HTML nor markdown is stored.',
   },
 
   auth: {
