@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import type { CrawlArtifact } from '../pipeline/artifacts';
 import { stubLlm, stubSerp, stubSuggest } from '../pipeline/testSupport';
 import type { LlmIdea } from './responseSchema';
-import { assertIdeaCount, llmIdeasSchema } from './responseSchema';
+import { assertIdeaCount, llmIdeasSchema, minAcceptedCount } from './responseSchema';
 import { collectCandidates } from './collect';
 import { generateIdeas } from './generateIdeas';
 import { normalizePhrase, phraseWordCount } from './normalize';
@@ -80,6 +80,19 @@ function idea(over: Partial<LlmIdea> = {}): LlmIdea {
     intent: 'informational',
     ...over,
   };
+}
+
+/** Стаб модели, который всегда бросает переданную ошибку (429 и прочие). */
+function llmFailsWith(error: AppError): Parameters<typeof stubLlm>[0] {
+  return () => {
+    throw error;
+  };
+}
+
+/** Фразы кандидатов фикстуры — эталон «не выдумано» для fallback-идей. */
+async function candidatePhrases(c: IdeationContext, d: IdeationDeps): Promise<Set<string>> {
+  const candidates = await collectCandidates(c, d);
+  return new Set(candidates.map((candidate) => candidate.phrase));
 }
 
 // ── Нормализация ────────────────────────────────────────────────────────────
@@ -210,9 +223,24 @@ describe('llmIdeasSchema', () => {
     expect(() => llmIdeasSchema.parse(data)).toThrowError(AppError);
   });
 
-  it('assertIdeaCount падает при несовпадении числа', () => {
+  it('assertIdeaCount принимает ровно столько и падает на недоборе ниже мягкого минимума', () => {
     expect(() => assertIdeaCount([idea()], 2)).toThrowError(AppError);
     expect(() => assertIdeaCount([idea(), idea()], 2)).not.toThrow();
+  });
+
+  it('assertIdeaCount принимает мягкий минимум: 15 из 25 — ок, 14 из 25 — ошибка', () => {
+    const many = Array.from({ length: 15 }, () => idea());
+    expect(() => assertIdeaCount(many, 25)).not.toThrow();
+    const few = Array.from({ length: 14 }, () => idea());
+    expect(() => assertIdeaCount(few, 25)).toThrowError(AppError);
+  });
+
+  it('minAcceptedCount: max(5, 60%), но не больше самого запроса', () => {
+    expect(minAcceptedCount(25)).toBe(15);
+    expect(minAcceptedCount(20)).toBe(12);
+    expect(minAcceptedCount(9)).toBe(6);
+    expect(minAcceptedCount(8)).toBe(5);
+    expect(minAcceptedCount(3)).toBe(3);
   });
 });
 
@@ -239,7 +267,7 @@ describe('generateIdeas', () => {
     }
   });
 
-  it('отбрасывает идеи с выдуманным `keyword` (нет в кандидатах)', async () => {
+  it('выдуманный `keyword` в идею не попадает: при недоборе включается fallback', async () => {
     const d = deps(() => ({
       object: {
         ideas: [
@@ -248,18 +276,32 @@ describe('generateIdeas', () => {
         ],
       },
     }));
-    // Модель вернула 2 идеи, но одна не совпала — generateIdeas должен
-    // упасть с `validation_error`, потому что идей меньше `count`.
-    await expect(generateIdeas(ctx({ count: 2 }), d)).rejects.toThrowError(AppError);
+    // Модель вернула 2 идеи (просили 2), но одна с выдуманной фразой —
+    // годных осталось меньше минимума, и генератор собирает план из
+    // кандидатов. Выдуманная фраза наружу не выходит.
+    const out = await generateIdeas(ctx({ count: 2 }), d);
+    expect(out).toHaveLength(2);
+    const phrases = await candidatePhrases(ctx({ count: 2 }), d);
+    for (const item of out) {
+      expect(phrases.has(item.keyword)).toBe(true);
+    }
+    expect(out.map((item) => item.keyword)).not.toContain('совсем новый выдуманный запрос');
   });
 
-  it('падает с понятным кодом, если модель вернула меньше идей', async () => {
+  it('модель вернула слишком мало идей — fallback на кандидатов, не ошибка', async () => {
     const d = deps(() => ({ object: { ideas: [idea()] } }));
-    await expect(generateIdeas(ctx({ count: 5 }), d)).rejects.toThrowError(AppError);
+    const out = await generateIdeas(ctx({ count: 5 }), d);
+    expect(out).toHaveLength(5);
+    for (const item of out) {
+      expect(item.title.startsWith('Как выбрать: ')).toBe(true);
+    }
   });
 
-  it('падает, если кандидатов нет (все отфильтрованы)', async () => {
-    const d = deps(() => ({ object: { ideas: [] } }));
+  it('кандидатов нет вообще → validation_error, модель не вызывается', async () => {
+    const llm = stubLlm(() => {
+      throw new AppError('rate_limited', 'до вызова дело не дошло');
+    });
+    const d: IdeationDeps = { serp: stubSerp([]), suggest: stubSuggest([]), llm };
     const c = ctx({
       crawl: {
         ...BASE_CRAWL,
@@ -268,7 +310,8 @@ describe('generateIdeas', () => {
         ],
       },
     });
-    await expect(generateIdeas(c, d)).rejects.toThrowError(AppError);
+    await expect(generateIdeas(c, d)).rejects.toMatchObject({ code: 'validation_error' });
+    expect(llm.structuredCalls).toHaveLength(0);
   });
 
   it('проходит через стаб: `generateStructured` вызывается ровно один раз', async () => {
@@ -308,5 +351,126 @@ describe('generateIdeas', () => {
 
     expect(llm.structuredCalls[0]?.maxTokens).toBe(30 * IDEATION_TOKENS_PER_IDEA);
     expect(llm.structuredCalls[0]?.maxTokens).toBeGreaterThan(LLM_MAX_OUTPUT_TOKENS.ideation);
+  });
+});
+
+// ── Fallback: контент-план без работающей модели ────────────────────────────
+
+describe('generateIdeas: fallback на кандидатов при отказе модели', () => {
+  it('429 (rate_limited) → детерминированные идеи из кандидатов, шаг не падает', async () => {
+    const d = deps(
+      llmFailsWith(new AppError('rate_limited', 'OpenRouter ограничил частоту запросов')),
+    );
+    const out = await generateIdeas(ctx({ count: 3 }), d);
+
+    expect(out).toHaveLength(3);
+    const phrases = await candidatePhrases(ctx({ count: 3 }), d);
+    for (const item of out) {
+      expect(phrases.has(item.keyword)).toBe(true);
+      expect(item.title.startsWith('Как выбрать: ')).toBe(true);
+      expect(item.intent).toBe('informational');
+      expect(item.priority).toBeGreaterThan(0);
+    }
+    // Модель была вызвана одна попытка — fallback только после её отказа.
+    expect((d.llm as ReturnType<typeof stubLlm>).structuredCalls).toHaveLength(1);
+  });
+
+  it('external_service_error (битый JSON шлюза) → те же детерминированные идеи', async () => {
+    const d = deps(llmFailsWith(new AppError('external_service_error', 'OpenRouter недоступен')));
+    const out = await generateIdeas(ctx({ count: 4 }), d);
+    expect(out).toHaveLength(4);
+    const phrases = await candidatePhrases(ctx({ count: 4 }), d);
+    for (const item of out) {
+      expect(phrases.has(item.keyword)).toBe(true);
+    }
+  });
+
+  it('validation_error схемы ответа (неизвестный intent) → fallback, не ошибка шага', async () => {
+    const d = deps(() => ({
+      object: { ideas: [idea({ intent: 'spam' as never })] },
+    }));
+    const out = await generateIdeas(ctx({ count: 4 }), d);
+    expect(out).toHaveLength(4);
+    expect(out[0]?.title.startsWith('Как выбрать: ')).toBe(true);
+  });
+
+  it('короткий ответ модели (4 идеи из 25) → fallback на всех доступных кандидатов', async () => {
+    const d = deps(() => ({ object: { ideas: [idea(), idea(), idea(), idea()] } }));
+    const out = await generateIdeas(ctx(), d);
+    // В фикстуре 12 кандидатов (6 из crawl + 3 из suggest + 3 новых из serp),
+    // меньше запрошенных 25 —fallback отдаёт ровно их все.
+    expect(out).toHaveLength(12);
+    expect(out[0]?.title.startsWith('Как выбрать: ')).toBe(true);
+  });
+
+  it('короткий, но достаточный ответ модели (16 из 25) принимается без fallback', async () => {
+    const modelIdeas: LlmIdea[] = Array.from({ length: 16 }, () =>
+      idea({ title: 'Заголовок от модели', angle: 'Угол от модели.' }),
+    );
+    const d = deps(() => ({ object: { ideas: modelIdeas } }));
+    const out = await generateIdeas(ctx(), d);
+    expect(out).toHaveLength(16);
+    expect(out[0]?.title).toBe('Заголовок от модели');
+    expect(out[0]?.title.startsWith('Как выбрать: ')).toBe(false);
+  });
+
+  it('количество fallback-идей = min(requested, candidates.length)', async () => {
+    const failing = () => deps(llmFailsWith(new AppError('rate_limited', '429')));
+    const capped = await generateIdeas(ctx({ count: 100 }), failing());
+    expect(capped).toHaveLength(12); // кандидатов в фикстуре меньше, чем просят
+    const few = await generateIdeas(ctx({ count: 3 }), failing());
+    expect(few).toHaveLength(3);
+  });
+
+  it('fallback: приоритет считается scoring и не растёт по списку', async () => {
+    const d = deps(llmFailsWith(new AppError('rate_limited', '429')));
+    const c = ctx({ count: 12 });
+    const candidates = await collectCandidates(c, d);
+    const expectedPriorities = candidates
+      .map((x) =>
+        scorePriority({
+          occurrences: x.occurrences,
+          inKeyPage: x.inKeyPage,
+          wordCount: phraseWordCount(x.phrase, 'ru'),
+          intent: 'informational',
+        }),
+      )
+      .sort((a, b) => b - a);
+
+    const out = await generateIdeas(c, d);
+    expect(out.map((item) => item.priority)).toEqual(expectedPriorities);
+  });
+
+  it('fallback: source идеи — из её кандидата', async () => {
+    const d = deps(llmFailsWith(new AppError('rate_limited', '429')));
+    const c = ctx({ count: 12 });
+    const candidates = await collectCandidates(c, d);
+    const out = await generateIdeas(c, d);
+    for (const item of out) {
+      const candidate = candidates.find((x) => x.phrase === item.keyword);
+      expect(candidate).toBeDefined();
+      expect([...(candidate?.sources ?? [])]).toContain(item.source);
+    }
+  });
+
+  it('fallback: язык ru даёт русские заголовки, en — английские', async () => {
+    const ru = await generateIdeas(
+      ctx({ language: 'ru', count: 2 }),
+      deps(llmFailsWith(new AppError('rate_limited', '429'))),
+    );
+    expect(ru[0]?.title.startsWith('Как выбрать: ')).toBe(true);
+
+    const en = await generateIdeas(
+      ctx({ language: 'en', count: 2 }),
+      deps(llmFailsWith(new AppError('rate_limited', '429'))),
+    );
+    expect(en[0]?.title.startsWith('How to choose: ')).toBe(true);
+  });
+
+  it('непочинимая ошибка модели (internal_error) не прячется за fallback', async () => {
+    const d = deps(llmFailsWith(new AppError('internal_error', 'это наш баг')));
+    await expect(generateIdeas(ctx({ count: 3 }), d)).rejects.toMatchObject({
+      code: 'internal_error',
+    });
   });
 });

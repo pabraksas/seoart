@@ -43,15 +43,28 @@ export const llmIdeasSchema = objectSchema({
 });
 
 /**
- * Проверить `count`: ровно столько идей, сколько просили. Модель может
- * вернуть меньше — это нарушение контракта, и шаг падает с понятным кодом.
+ * Мягкий минимум идей от модели: `max(5, ceil(expected * 0.6))`, но не больше
+ * самого `expected`. Ограничение справа нужно малым прогонам: при `expected` 3
+ * требовать 5 идей бессмысленно — модель физически не сможет выполнить просьбу,
+ * и любой ответ ушёл бы в fallback.
+ */
+export function minAcceptedCount(expected: number): number {
+  return Math.min(expected, Math.max(5, Math.ceil(expected * 0.6)));
+}
+
+/**
+ * Проверить `count` мягко: принимать не меньше `minAcceptedCount(expected)`,
+ * если остальное валидно. Заметный недобор — та же ошибка `validation_error`,
+ * но вызывающий код (`generateIdeas`) не роняет шаг, а собирает идеи
+ * детерминированно из кандидатов.
  *
  * @throws AppError `validation_error` с `path: $.ideas`.
  */
 export function assertIdeaCount(ideas: readonly LlmIdea[], expected: number): void {
-  if (ideas.length !== expected) {
-    throw new AppError('validation_error', 'Модель вернула не тот список идей', {
-      details: { expected, got: ideas.length, path: '$.ideas' },
+  const minimum = minAcceptedCount(expected);
+  if (ideas.length < minimum) {
+    throw new AppError('validation_error', 'Модель вернула слишком мало идей', {
+      details: { expected, min: minimum, got: ideas.length, path: '$.ideas' },
     });
   }
 }
