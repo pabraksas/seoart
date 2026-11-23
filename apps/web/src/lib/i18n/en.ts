@@ -79,6 +79,7 @@ export const en = {
         articles: '1 article',
         projects: '1 project',
         cta: 'Start free',
+        tooltip: 'One article and one project — enough to test the pipeline end to end. No card required.',
         highlighted: false,
       },
       {
@@ -88,6 +89,7 @@ export const en = {
         articles: '30 articles',
         projects: '1 project',
         cta: 'Choose Starter',
+        tooltip: 'Thirty articles a month for a single site: a steady weekly content cadence with one project to manage.',
         highlighted: true,
       },
       {
@@ -97,6 +99,7 @@ export const en = {
         articles: '100 articles',
         projects: '3 projects',
         cta: 'Choose Growth',
+        tooltip: 'One hundred articles and three projects — for teams that run several sites or clients from one account.',
         highlighted: false,
       },
     ],
@@ -269,6 +272,9 @@ export const en = {
       createNameHint: '3 to 60 characters.',
       createSubmit: 'Create key',
       createdHeading: 'Your new key',
+      createdLead: 'Copy the full key now and store it somewhere safe. After you hide it, only its prefix stays visible.',
+      copyHint: 'Select all and copy.',
+      hideCta: 'I copied it — hide the key',
       createdWarning: 'Copy it now. This is the only time the full key is shown — after this page reloads you will only see its prefix.',
       createdKeyLabel: 'Key',
       checkButton: 'Check connection',

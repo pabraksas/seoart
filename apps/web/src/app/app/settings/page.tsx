@@ -62,6 +62,13 @@ export default async function SettingsPage() {
           nameLabel={copy.createNameLabel}
           nameHint={copy.createNameHint}
           submitLabel={copy.createSubmit}
+          created={{
+            heading: copy.createdHeading,
+            lead: copy.createdLead,
+            warning: copy.createdWarning,
+            copyHint: copy.copyHint,
+            hideCta: copy.hideCta,
+          }}
           check={{
             button: copy.checkButton,
             busy: copy.checkBusy,
