@@ -26,7 +26,8 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const locale = await getLocale();
   const dictionary = dictionaries[locale];
   // Авторизованный пользователь: логотип и Home ведут в кабинет, в навигации —
-  // Dashboard и Logout. Гость видит старое меню.
+  // Dashboard, а справа от переключателя языка — кнопка Logout. Гость видит
+  // старое меню.
   const actor = await getCurrentActor();
   const homeHref = actor !== null ? '/app' : '/';
 
@@ -40,19 +41,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
             </Link>
             <nav className="flex items-center gap-6 text-sm text-neutral-600">
               {actor !== null ? (
-                <>
-                  <Link href="/app" className="hover:text-neutral-900">
-                    {dictionary.nav.dashboard}
-                  </Link>
-                  <form action="/api/auth/logout" method="post">
-                    <button
-                      type="submit"
-                      className="cursor-pointer hover:text-neutral-900"
-                    >
-                      {dictionary.nav.logout}
-                    </button>
-                  </form>
-                </>
+                <Link href="/app" className="hover:text-neutral-900">
+                  {dictionary.nav.dashboard}
+                </Link>
               ) : (
                 <Link href="/" className="hover:text-neutral-900">
                   {dictionary.nav.home}
@@ -62,7 +53,19 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
                 {dictionary.nav.pricing}
               </Link>
             </nav>
-            <LocaleSwitcher dictionary={dictionary} active={locale} />
+            <div className="flex flex-wrap items-center gap-3">
+              <LocaleSwitcher dictionary={dictionary} active={locale} />
+              {actor !== null ? (
+                <form action="/api/auth/logout" method="post">
+                  <button
+                    type="submit"
+                    className="cursor-pointer rounded-md border border-neutral-300 px-3 py-1 text-sm text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
+                  >
+                    {dictionary.nav.logout}
+                  </button>
+                </form>
+              ) : null}
+            </div>
           </div>
         </header>
 
