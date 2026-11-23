@@ -21,7 +21,16 @@ import { emailSchema, parseInput, tokenSchema } from './validation';
  * Отправляет письмо со сменой пароля. Если такого email нет — молча выходим:
  * наружу уходит тот же успех, что и для существующего адреса.
  */
-export async function requestPasswordReset(db: Db, email: string): Promise<void> {
+/** Необязательные детали: origin запроса для ссылки в письме. */
+export interface ResetOptions {
+  readonly origin?: string;
+}
+
+export async function requestPasswordReset(
+  db: Db,
+  email: string,
+  options: ResetOptions = {},
+): Promise<void> {
   const clean = parseInput(emailSchema, email);
 
   const rows = await db
@@ -43,7 +52,10 @@ export async function requestPasswordReset(db: Db, email: string): Promise<void>
     expiresAt: hoursFromNow(PASSWORD_RESET_TTL_HOURS),
   });
 
-  await sendPasswordResetEmail({ to: user.email, link: passwordResetLink(resetToken.token) });
+  await sendPasswordResetEmail({
+    to: user.email,
+    link: passwordResetLink(resetToken.token, options.origin),
+  });
 }
 
 /**

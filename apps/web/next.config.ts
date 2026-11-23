@@ -2,6 +2,13 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   /* config options here */
+  // Хосты, которые dev-сервер обязан принять при запросе с чужого хоста
+  // (ngrok, nginx-прокси). Без этого Next.js 16 отвечает 404 page not found.
+  // Записи — hostname без схемы и порта; поддерживается *.domain.tld.
+  allowedDevOrigins: (process.env.DEV_ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== ''),
   cacheComponents: true,
   partialPrefetching: true,
   experimental: {

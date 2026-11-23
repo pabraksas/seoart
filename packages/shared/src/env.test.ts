@@ -87,6 +87,7 @@ describe('parseEnv', () => {
   it('ключи провайдеров опциональны, а базы URL и хранилища имеют defaults', () => {
     const env = parseEnv(validEnv());
 
+    expect(env.PUBLIC_URL).toBeUndefined();
     expect(env.LLM_PROVIDER).toBe('openrouter');
     expect(env.OPENROUTER_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
@@ -104,12 +105,29 @@ describe('parseEnv', () => {
       OPENAI_API_KEY: '   ',
       STORAGE_DIR: '',
       OPENROUTER_BASE_URL: '',
+      PUBLIC_URL: '',
     });
 
     expect(env.OPENROUTER_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.STORAGE_DIR).toBe('/app/.storage');
     expect(env.OPENROUTER_BASE_URL).toBe('https://openrouter.ai/api/v1');
+    expect(env.PUBLIC_URL).toBeUndefined();
+  });
+
+  it('PUBLIC_URL принимается, если задан валидным URL', () => {
+    const env = parseEnv({
+      ...validEnv(),
+      PUBLIC_URL: 'https://e9c2-aaaa.ngrok-free.app',
+    });
+
+    expect(env.PUBLIC_URL).toBe('https://e9c2-aaaa.ngrok-free.app');
+  });
+
+  it('PUBLIC_URL не принимает не-URL', () => {
+    expect(envError({ ...validEnv(), PUBLIC_URL: 'не-url' })).toContain(
+      'PUBLIC_URL: ожидался URL',
+    );
   });
 
   it('значения провайдеров попадают в окружение как есть', () => {

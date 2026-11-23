@@ -81,7 +81,16 @@ function isUniqueViolation(error: unknown): boolean {
  * @throws AppError('conflict') — email уже занят.
  * @throws AppError('external_service_error') — письмо не ушло.
  */
-export async function registerAccount(db: Db, input: RegisterInput): Promise<RegisteredAccount> {
+/** Необязательные детали: origin запроса для ссылки в письме. */
+export interface RegisterOptions {
+  readonly origin?: string;
+}
+
+export async function registerAccount(
+  db: Db,
+  input: RegisterInput,
+  options: RegisterOptions = {},
+): Promise<RegisteredAccount> {
   const data = parseInput(registerInputSchema, input);
   assertPasswordPolicy(data.password);
 
@@ -136,6 +145,9 @@ export async function registerAccount(db: Db, input: RegisterInput): Promise<Reg
       throw error;
     });
 
-  await sendVerificationEmail({ to: email, link: verificationLink(verifyToken.token) });
+  await sendVerificationEmail({
+    to: email,
+    link: verificationLink(verifyToken.token, options.origin),
+  });
   return created;
 }

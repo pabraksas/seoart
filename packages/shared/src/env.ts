@@ -51,6 +51,18 @@ const envSchema = z.object({
   SMTP_PASSWORD: z.preprocess(emptyToUndefined, z.string().optional()),
   MAIL_FROM: z.email({ error: 'ожидался email, например no-reply@example.com' }),
   APP_URL: z.url({ error: 'ожидался URL, например http://localhost:3000' }),
+  /**
+   * Приоритетный публичный адрес для ссылок в письмах (подтверждение email,
+   * сброс пароля). Пустая строка — «не задано»: тогда берётся хост самого
+   * запроса (x-forwarded-host / host), а в самом последнем случае — APP_URL.
+   * Для ngrok можно задать вручную: https://e9c2-xxxx.ngrok-free.app
+   */
+  PUBLIC_URL: z.preprocess(
+    emptyToUndefined,
+    z
+      .url({ error: 'ожидался URL, например https://e9c2-xxxx.ngrok-free.app' })
+      .optional(),
+  ),
   SESSION_SECRET: z.string().min(32, {
     error: 'нужно не менее 32 символов, сгенерировать: openssl rand -hex 32',
   }),
