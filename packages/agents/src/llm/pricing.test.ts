@@ -5,6 +5,7 @@ import {
   estimateCostUsd,
   FALLBACK_PRICE,
   priceFor,
+  reportedCostUsd,
   roundUsd,
 } from './pricing';
 
@@ -28,6 +29,34 @@ describe('roundUsd', () => {
   it('NaN и бесконечность считает ошибкой, а не нулём', () => {
     expect(() => roundUsd(Number.NaN)).toThrowError(/посчитать стоимость/);
     expect(() => roundUsd(Number.POSITIVE_INFINITY)).toThrowError(/посчитать стоимость/);
+  });
+});
+
+describe('reportedCostUsd', () => {
+  it('числу верит, в том числе нулю бесплатной модели', () => {
+    expect(reportedCostUsd(0)).toBe(0);
+    expect(Object.is(reportedCostUsd(0), 0)).toBe(true);
+    expect(reportedCostUsd(0.0123)).toBe(0.0123);
+  });
+
+  it('округляет до шести знаков llm_calls', () => {
+    expect(reportedCostUsd(0.0123456789)).toBe(0.012346);
+  });
+
+  it('строке, булю, объекту и отсутствию поля не верит', () => {
+    expect(reportedCostUsd('0.0123')).toBeNull();
+    expect(reportedCostUsd('0')).toBeNull();
+    expect(reportedCostUsd(false)).toBeNull();
+    expect(reportedCostUsd({ usd: 0 })).toBeNull();
+    expect(reportedCostUsd(undefined)).toBeNull();
+    expect(reportedCostUsd(null)).toBeNull();
+  });
+
+  it('NaN, бесконечность и отрицательное — null, то есть расчёт по таблице', () => {
+    expect(reportedCostUsd(Number.NaN)).toBeNull();
+    expect(reportedCostUsd(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(reportedCostUsd(Number.NEGATIVE_INFINITY)).toBeNull();
+    expect(reportedCostUsd(-0.5)).toBeNull();
   });
 });
 

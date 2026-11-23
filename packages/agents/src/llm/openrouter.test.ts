@@ -161,6 +161,88 @@ describe('parseCompletionResponse', () => {
   });
 });
 
+/**
+ * Ответ OpenRouter с произвольным содержимым `usage` — в том числе мусорным.
+ * Токены фиксированы (1000/500), чтобы по ним было видно fallback-расчёт.
+ */
+const bodyWithUsage = (
+  usage: Record<string, unknown>,
+  choiceExtra?: Record<string, unknown>,
+): string =>
+  JSON.stringify({
+    id: 'gen-2',
+    model: 'openai/gpt-5-mini',
+    choices: [
+      { index: 0, message: { role: 'assistant', content: 'ok' }, ...(choiceExtra ?? {}) },
+    ],
+    usage: { prompt_tokens: 1_000, completion_tokens: 500, ...usage },
+  });
+
+describe('parseCompletionResponse: стоимость из usage.cost', () => {
+  /** За эти токены таблица взяла бы 0.00125 — по ней и узнаём fallback. */
+  const table = { 'openai/gpt-5-mini': { prompt: 0.25, completion: 2 } };
+  const TABLE_COST = 0.001_25;
+
+  const parse = (usage: Record<string, unknown>, choiceExtra?: Record<string, unknown>) =>
+    parseCompletionResponse(bodyWithUsage(usage, choiceExtra), {
+      model: 'openai/gpt-5-mini',
+      table,
+    });
+
+  it('стоимость 0 от бесплатной модели — именно 0, а не расчёт по таблице', () => {
+    const parsed = parse({ prompt_tokens: 11_024, completion_tokens: 6_811, cost: 0 });
+
+    expect(parsed.usage.costUsd).toBe(0);
+    expect(Object.is(parsed.usage.costUsd, 0)).toBe(true);
+    // Токены при этом сохраняются: без них журнал бессмысленен.
+    expect(parsed.usage.promptTokens).toBe(11_024);
+    expect(parsed.usage.completionTokens).toBe(6_811);
+  });
+
+  it('названная роутером стоимость берётся как есть, не пересчитывается', () => {
+    expect(parse({ cost: 0.0123 }).usage.costUsd).toBe(0.0123);
+  });
+
+  it('без поля cost — fallback по таблице цен', () => {
+    expect(parse({}).usage.costUsd).toBe(TABLE_COST);
+  });
+
+  it('строка, отрицательное, null и null-подобное — fallback, а не ноль', () => {
+    expect(parse({ cost: '0.0123' }).usage.costUsd).toBe(TABLE_COST);
+    expect(parse({ cost: '-0.5' }).usage.costUsd).toBe(TABLE_COST);
+    expect(parse({ cost: -0.5 }).usage.costUsd).toBe(TABLE_COST);
+    expect(parse({ cost: null }).usage.costUsd).toBe(TABLE_COST);
+    expect(parse({ cost: false }).usage.costUsd).toBe(TABLE_COST);
+    expect(parse({ cost: { amount: 0 } }).usage.costUsd).toBe(TABLE_COST);
+  });
+
+  it('мусорное число (Infinity из 1e400) — тоже fallback', () => {
+    // JSON не умеет NaN, поэтому неконечное значение моделируем числом вне
+    // диапазона: JSON.parse превращает его в Infinity.
+    const raw =
+      '{"model":"openai/gpt-5-mini","choices":[{"message":{"content":"ok"}}],' +
+      '"usage":{"prompt_tokens":1000,"completion_tokens":500,"cost":1e400}}';
+
+    expect(parseCompletionResponse(raw, { model: 'openai/gpt-5-mini', table }).usage.costUsd).toBe(
+      TABLE_COST,
+    );
+  });
+
+  it('стоимость роутера округляется до шести знаков, как в llm_calls', () => {
+    expect(parse({ cost: 0.0123456789 }).usage.costUsd).toBe(0.012346);
+    expect(parse({ cost: 0.000_000_4 }).usage.costUsd).toBe(0);
+  });
+
+  it('cost внутри choices не используется: засчитывают только верхний usage', () => {
+    const withNested = parse({}, { usage: { cost: 5 } });
+    expect(withNested.usage.costUsd).toBe(TABLE_COST);
+
+    // Верхний ноль важнее «дорогого» вложенного.
+    const both = parse({ cost: 0 }, { usage: { cost: 5 } });
+    expect(both.usage.costUsd).toBe(0);
+  });
+});
+
 describe('extractJsonObject', () => {
   it('раскрывает ```json-блок и режет текст вокруг него', () => {
     expect(extractJsonObject('Вот ответ:\n```json\n{"a":1}\n```\nГотово')).toEqual({ a: 1 });
@@ -191,6 +273,29 @@ describe('createOpenRouterProvider.generate', () => {
       model: 'openai/gpt-5-mini',
       text: 'Готово',
       usage: expect.objectContaining({ promptTokens: 1200, completionTokens: 300 }),
+    });
+  });
+
+  it('бесплатная модель: в usage.costUsd попадает 0 из ответа, а не оценка по таблице', async () => {
+    // Модели нет в таблице цен, поэтому старый расчёт дал бы $0.676185 по
+    // консервативной цене, хотя роутер списал ноль.
+    const freeBody = JSON.stringify({
+      id: 'gen-free',
+      model: 'particle-ai/particle-1:free',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 11_024, completion_tokens: 6_811, total_tokens: 17_835, cost: 0 },
+    });
+    const { fetchImpl } = makeFetchStub([{ body: freeBody }]);
+
+    const result = await createOpenRouterProvider({
+      ...baseOptions,
+      fetchImpl,
+    }).generate({ prompt: 'текст', model: 'particle-ai/particle-1:free' });
+
+    expect(result.usage).toEqual({
+      promptTokens: 11_024,
+      completionTokens: 6_811,
+      costUsd: 0,
     });
   });
 

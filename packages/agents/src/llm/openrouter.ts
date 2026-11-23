@@ -20,6 +20,7 @@ import {
   DEFAULT_PRICING,
   estimateCostUsd,
   FALLBACK_PRICE,
+  reportedCostUsd,
   type PricingTable,
   type TokenPrice,
 } from './pricing';
@@ -41,6 +42,10 @@ export interface ModelChoices {
 export interface LlmUsage {
   readonly promptTokens: number;
   readonly completionTokens: number;
+  /**
+   * USD: сумма, которую роутер назвал в `usage.cost` (для бесплатных моделей
+   * это 0), а если поля нет или оно мусорное — оценка по таблице цен.
+   */
   readonly costUsd: number;
 }
 
@@ -124,7 +129,7 @@ export interface OpenRouterOptions {
   /** По умолчанию — OPENROUTER_MODEL_STRONG / OPENROUTER_MODEL_FAST. */
   readonly strongModel?: string;
   readonly fastModel?: string;
-  /** Таблица цен для расчёта `costUsd`. */
+  /** Таблица цен для fallback-оценки, когда роутер не назвал свою стоимость. */
   readonly pricing?: PricingTable;
   /** Цена для моделей вне таблицы. */
   readonly fallbackPrice?: TokenPrice;
@@ -226,7 +231,41 @@ export function resolveModelName(requested: string | undefined, choices: ModelCh
 }
 
 /**
+ * Стоимость вызова для `llm_calls`.
+ *
+ * Сначала то, что роутер списал по-настоящему (`usage.cost`) — только он знает
+ * и тариф аккаунта, и то, что модель бесплатная. Расчёт по таблице — fallback
+ * для ответов без этого поля и для мусорных значений.
+ *
+ * Поле читается ровно из верхнего `usage`: `cost` внутри `choices[0]`
+ * относится к отдельному провайдеру варианта и к балансу аккаунта отношения
+ * не имеет.
+ */
+function resolveCostUsd(input: {
+  readonly usage: Record<string, unknown>;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly model: string;
+  readonly table?: PricingTable;
+  readonly fallback?: TokenPrice;
+}): number {
+  const reported = reportedCostUsd(input.usage.cost);
+  if (reported !== null) {
+    return reported;
+  }
+  return estimateCostUsd({
+    usage: { promptTokens: input.promptTokens, completionTokens: input.completionTokens },
+    model: input.model,
+    table: input.table ?? DEFAULT_PRICING,
+    fallback: input.fallback ?? FALLBACK_PRICE,
+  });
+}
+
+/**
  * Разобрать JSON ответа и посчитать стоимость.
+ *
+ * Токены всегда берутся из ответа как есть: на стоимость они влияют только
+ * когда роутер не назвал `usage.cost`.
  *
  * @throws AppError `external_service_error` — битый JSON, `error` в ответе,
  * пустой `choices`, отсутствие текста или невозможные токены.
@@ -277,11 +316,14 @@ export function parseCompletionResponse(
     usage: {
       promptTokens,
       completionTokens,
-      costUsd: estimateCostUsd({
-        usage: { promptTokens, completionTokens },
+      costUsd: resolveCostUsd({
+        // Только верхний `usage`: вложенные `cost` (в `choices`) игнорируем.
+        usage,
+        promptTokens,
+        completionTokens,
         model,
-        table: input.table ?? DEFAULT_PRICING,
-        fallback: input.fallback ?? FALLBACK_PRICE,
+        table: input.table,
+        fallback: input.fallback,
       }),
     },
   };
