@@ -74,6 +74,7 @@ function plannedHeadline(overrides: Partial<PlannedHeadline> = {}): PlannedHeadl
     id: 'headline-1',
     title: 'Секретный рецепт латте от бариста',
     angle: 'интервью с шефом',
+    source: 'manual',
     ...overrides,
   };
 }
@@ -593,6 +594,31 @@ describe('planned-headline как тема тика', () => {
       slug: 'sekretnyy-retsept-latte-ot-barista',
     });
     expect(logs.join('\n')).toContain('planned-headline');
+  });
+
+  it('headline из новостной ленты (source=generated) → статья is_news=true', async () => {
+    const headline = plannedHeadline({ source: 'generated' });
+    const { repo, scheduleArticle } = createFakeRepo({ headline });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+
+    expect(firstCall<ScheduleArticleInput>(scheduleArticle)).toMatchObject({
+      headlineId: headline.id,
+      isNews: true,
+    });
+  });
+
+  it('ручной headline (source=manual) → is_news не ставится', async () => {
+    const { repo, scheduleArticle } = createFakeRepo({ headline: plannedHeadline() });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+
+    const input = firstCall<ScheduleArticleInput>(scheduleArticle);
+    expect(input?.isNews ?? false).toBe(false);
   });
 
   it('headline без angle: статья создаётся всё равно', async () => {

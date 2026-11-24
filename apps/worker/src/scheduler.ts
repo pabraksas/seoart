@@ -238,6 +238,8 @@ export async function tickProject(
   const isHeadline = topic.kind === 'headline';
   const ideaId = topic.kind === 'idea' ? topic.id : null;
   const headlineId = topic.kind === 'headline' ? topic.id : undefined;
+  /** Headline из новостной ленты (source='generated') → статья с is_news=true. */
+  const isNews = isHeadline && topic.source === 'generated';
 
   const result = await ports.repo.scheduleArticle({
     projectId: project.id,
@@ -245,7 +247,7 @@ export async function tickProject(
     ideaId,
     slug,
     title: topic.title,
-    ...(isHeadline ? { customHeadline: topic.title, headlineId } : {}),
+    ...(isHeadline ? { customHeadline: topic.title, headlineId, ...(isNews ? { isNews: true as const } : {}) } : {}),
     nextRunAt: next,
     at,
     afterInsert: async (articleId: string): Promise<void> => {

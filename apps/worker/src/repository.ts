@@ -71,6 +71,8 @@ export interface PlannedHeadline {
   readonly id: string;
   readonly title: string;
   readonly angle: string | null;
+  /** `headline_source`: `manual` | `api` | `generated`. */
+  readonly source: string;
 }
 
 /** Строка журнала обращений к модели (`llm_calls`). */
@@ -116,6 +118,8 @@ export interface ScheduleArticleInput {
   readonly customHeadline?: string;
   /** Id строки `headlines`: помечается `used` и получает `article_id` (идемпотентность). */
   readonly headlineId?: string;
+  /** Headline из `source='generated'` (новость): статья создаётся с `is_news = true`. */
+  readonly isNews?: boolean;
   /** Новый `projects.next_run_at` — следующий слот после наступившего. */
   readonly nextRunAt: Date;
   /** Момент тика: по нему сверяется актуальность слота. */
@@ -567,7 +571,7 @@ export function createRepository(db: Db): Repository {
     at: Date,
   ): Promise<PlannedHeadline | null> {
     const rows: Array<Record<string, unknown>> = await sql`
-      SELECT id, title, angle
+      SELECT id, title, angle, source
       FROM headlines
       WHERE project_id = ${projectId}
         AND status = 'planned'
@@ -584,6 +588,7 @@ export function createRepository(db: Db): Repository {
       id: String(row['id']),
       title: String(row['title']),
       angle: toText(row['angle']),
+      source: String(row['source'] ?? 'manual'),
     };
   }
 
@@ -698,10 +703,10 @@ export function createRepository(db: Db): Repository {
       }
 
       const inserted: Array<Record<string, unknown>> = await tx`
-        INSERT INTO articles (project_id, idea_id, slug, title, status, custom_headline)
+        INSERT INTO articles (project_id, idea_id, slug, title, status, custom_headline, is_news)
         VALUES
           (${input.projectId}, ${input.ideaId}, ${input.slug}, ${input.title}, 'generating',
-           ${input.customHeadline ?? null})
+           ${input.customHeadline ?? null}, ${input.isNews === true ? 1 : 0})
         ON CONFLICT DO NOTHING
         RETURNING id
       `;
