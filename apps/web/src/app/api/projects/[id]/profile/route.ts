@@ -147,12 +147,12 @@ export async function PATCH(
     // $onUpdate работает лишь через query API, который тут не используется.
     await db.$client`
       UPDATE projects SET
-        profile_summary = CASE WHEN ${'summary' in patch}::boolean THEN profile_summary ELSE ${patch.summary ?? null} END,
-        blog_theme = CASE WHEN ${'blogTheme' in patch}::boolean THEN blog_theme ELSE ${patch.blogTheme ?? null} END,
-        key_features = CASE WHEN ${'keyFeatures' in patch}::boolean THEN key_features ELSE ${patch.keyFeatures ?? null} END,
-        pricing_notes = CASE WHEN ${'pricingNotes' in patch}::boolean THEN pricing_notes ELSE ${patch.pricingNotes ?? null} END,
-        faq_notes = CASE WHEN ${'faqNotes' in patch}::boolean THEN faq_notes ELSE ${patch.faqNotes ?? null} END,
-        target_audience = CASE WHEN ${'targetAudience' in patch}::boolean THEN target_audience ELSE ${patch.targetAudience ?? null} END,
+        profile_summary = CASE WHEN ${'summary' in patch}::boolean THEN ${patch.summary ?? null} ELSE profile_summary END,
+        blog_theme = CASE WHEN ${'blogTheme' in patch}::boolean THEN ${patch.blogTheme ?? null} ELSE blog_theme END,
+        key_features = CASE WHEN ${'keyFeatures' in patch}::boolean THEN ${patch.keyFeatures ?? null} ELSE key_features END,
+        pricing_notes = CASE WHEN ${'pricingNotes' in patch}::boolean THEN ${patch.pricingNotes ?? null} ELSE pricing_notes END,
+        faq_notes = CASE WHEN ${'faqNotes' in patch}::boolean THEN ${patch.faqNotes ?? null} ELSE faq_notes END,
+        target_audience = CASE WHEN ${'targetAudience' in patch}::boolean THEN ${patch.targetAudience ?? null} ELSE target_audience END,
         updated_at = NOW()
       WHERE id = ${id}
     `;
