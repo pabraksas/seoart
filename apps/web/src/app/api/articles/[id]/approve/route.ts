@@ -17,6 +17,7 @@
 
 import { getDb } from '@seobot/db';
 import { getCurrentActor } from '@/lib/session';
+import { deliverArticlePublished } from '@/lib/webhook-delivery';
 
 function notFound(): Response {
   return Response.json({ error: 'not_found' }, { status: 404 });
@@ -70,6 +71,13 @@ export async function POST(
     // Статус поменялся параллельно — повторный вызов увидит 409.
     return conflict();
   }
+
+  // Webhook-доставка идёт до ответа: `deliverArticlePublished` сам ловит все
+  // сетевые ошибки и не пробрасывает — одобрение не падает из-за чужого endpoint.
+  // Дожидаемся завершения: Next.js обрывает `void` при завершении запроса.
+  await deliverArticlePublished(db, id).catch((err: unknown) => {
+    console.error('webhook-delivery-failed', err instanceof Error ? err.message : err);
+  });
 
   return Response.json({ id, status: 'ready' }, { status: 200 });
 }
