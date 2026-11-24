@@ -293,25 +293,29 @@ export const en = {
   },
 
   /**
-   * `/referral` — страница реферальной программы. Самой программы ещё нет
-   * (этап P5 плана parity): коды не выпускаются, приглашения не считаются,
-   * кредиты не начисляются. Поэтому здесь нет ни одной суммы — только механика
-   * «пригласил → получили оба» и плашка о том, что награды подключат позже.
+   * Тексты реферальной программы: витрина `/referral`, поле кода на `/register`
+   * и раздел `/app/referral` в личном кабинете.
+   *
+   * Программа работает: код выдаётся при создании аккаунта, приглашение
+   * считается по колонке `accounts.referred_by`, награда — константа
+   * `REFERRAL_BONUS_CREDITS` из `@seobot/auth`. Числа в тексты не вписываем:
+   * где сумма нужна, там стоит токен `{{bonus}}`, а его подставляет
+   * `fillTemplate` в `lib/referral.ts`.
    */
   referral: {
     heading: 'Refer a friend',
     subheading:
-      'Send a friend a link with your code. Once the programme is live, a signup through that link credits both of you.',
+      'Send a friend a link with your code. When they register through it, both balances grow.',
     notice:
-      'The programme is not live yet. Codes, signup attribution and credit rewards are stage P5 of our roadmap: today nothing is credited on either side, and we are not announcing amounts — the numbers appear on this page the day the programme starts.',
+      'The programme is live. Every account has its own eight-character code, a signup through your link credits both of you, and the list of everyone who came through it sits in your dashboard.',
     shareHeading: 'Your invite link',
     shareText:
       'Copy the link and send it anywhere — a message, a post, the footer of your own blog.',
     codeLabel: 'Referral code',
     codePlaceholder: 'your-code',
     codeHint:
-      'Personal codes are issued when the programme goes live. Until then, type any code to see how the link will look: nothing is stored on our side yet.',
-    codeFormat: '4 to 32 characters: letters, digits, hyphen or underscore.',
+      'Your personal code lives in the dashboard, under Referrals, and never changes. Here you can paste any code — including a friend’s — to build the signup link.',
+    codeFormat: 'A real code is 8 characters: capital letters A–Z and digits.',
     linkLabel: 'Invite link',
     copyCta: 'Copy link',
     copiedText: 'Link copied.',
@@ -320,29 +324,71 @@ export const en = {
       'The browser would not let us write to the clipboard. The link is selected: press Ctrl+C, or Cmd+C on macOS.',
     checkHeading: 'Got a code from a friend?',
     checkText:
-      'Paste it here to check the format. Registering with a code starts being credited once the programme is live; today the code only travels in the link.',
+      'Paste it here to check the format and open the signup form with the code already filled in.',
     checkLabel: 'Code from a friend',
     checkCta: 'Check code',
-    checkOkText: 'The format is right. Nothing is credited yet: the programme has not started.',
+    checkOkText: 'The format is right. Sign up with it — the form tells you whether the code is ours.',
     checkBadText: 'This does not look like a referral code.',
     registerCta: 'Sign up with this code',
-    howHeading: 'How it is going to work',
+    howHeading: 'How it works',
     how: [
       {
         title: 'You send the link',
-        text: 'Every invite link carries one code. When the programme goes live, that code is issued from your account and cannot be someone else’s.',
+        text: 'Each account gets one code the day it is created. It belongs to nobody else, and the link carries nothing but that code.',
       },
       {
         title: 'Your friend signs up',
-        text: 'They open the link and register, so the code stays attached to the new account from the very first request.',
+        text: 'They open the link and create an account: the code is attached to the new account in the very first request.',
       },
       {
         title: 'Both of you get credits',
-        text: 'Credits land on both balances at the moment the programme defines. Exact numbers are announced with the launch — we do not promise figures we have not measured.',
+        text: 'A code we recognise adds credits to your friend’s balance and the same amount to yours — in one database transaction, so one half never appears without the other.',
       },
     ],
+    /** Витрина ведёт в ЛК: именно там лежит настоящий код аккаунта. */
+    dashboardCta: 'Open your code in the dashboard',
     faqCta: 'Read the FAQ',
     backHome: 'Back to the home page',
+
+    /**
+     * Поле «код друга» на `/register`. Значение приходит из `?ref=`, и ни один
+     * из ответов не запрещает регистрацию: опечатка в восьми символах не должна
+     * стоить нам клиента.
+     */
+    register: {
+      label: 'Friend’s code (optional)',
+      hint: 'Filled in by itself when you arrive from an invite link.',
+      appliedText:
+        'Code {{code}} checks out: you and the friend who invited you each get {{bonus}} credits.',
+      unknownText:
+        'We have no account with code {{code}}, so nothing is credited. You can register anyway.',
+      invalidText:
+        'That is not one of our codes: eight characters, A–Z and digits. You can register anyway.',
+    },
+
+    /** `/app/referral` — раздел личного кабинета: свой код и приглашённые. */
+    app: {
+      heading: 'Referrals',
+      lead: 'Your code, your invite link and everyone who registered through it. Each accepted invite is worth {{bonus}} credits for both sides.',
+      codeHeading: 'Your code',
+      linkHeading: 'Invite link',
+      copyCodeCta: 'Copy code',
+      copyLinkCta: 'Copy link',
+      copiedText: 'Copied.',
+      copyFailedText:
+        'This browser would not give us the clipboard. The text is selected: press Ctrl+C, or Cmd+C on macOS.',
+      balanceHeading: 'What it brought you',
+      balanceLabel: 'Credits on the account',
+      invitedLabel: 'Invited accounts',
+      bonusLabel: 'Referral credits',
+      listHeading: 'Who came through your link',
+      listEmpty:
+        'Nobody yet. Copy the link above and send it to someone who would rather not write a blog by hand.',
+      columnEmail: 'Email',
+      columnDate: 'Registered',
+      footnote:
+        'Every bonus is its own row in your credit journal, next to the trial credit — so «where did these credits come from» always has an answer.',
+    },
   },
 
   pricing: {

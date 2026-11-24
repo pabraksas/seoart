@@ -2,11 +2,11 @@
  * `/referral` — витрина реферальной программы: «пригласи друга, кредиты получают
  * оба».
  *
- * Честно о статусе: самой программы ещё нет — выдача кодов, учёт приглашений и
- * награды кредитами это этап P5 плана parity (`docs/design/seobot-parity-plan.md`).
- * Поэтому на странице нет ни одной суммы, а над формой висит плашка «начислений
- * пока нет». Работает сегодня ровно то, что можно сделать без бэкенда: собрать
- * ссылку `APP_URL/register?ref=<код>`, скопировать её и проверить формат кода.
+ * Программа работает: код выдаётся при создании аккаунта (`registerAccount` в
+ * `@seobot/auth`), приглашение считается по `accounts.referred_by`, бонус —
+ * `REFERRAL_BONUS_CREDITS` на каждую сторону. Эта страница объясняет правила и
+ * умеет собрать ссылку из любого кода; настоящий код аккаунта, его ссылка и
+ * список приглашённых лежат в кабинете, на `/app/referral`.
  *
  * Сам интерактив живёт в `invite-panel.tsx`: буфер обмена и состояние полей
  * существуют только в браузере, серверной части про них знать нечего.
@@ -68,7 +68,7 @@ export default async function ReferralPage({
         <p className="max-w-2xl text-lg text-neutral-600">{copy.subheading}</p>
       </header>
 
-      <p className="max-w-2xl rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-relaxed text-amber-900">
+      <p className="max-w-2xl rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm leading-relaxed text-emerald-900">
         {copy.notice}
       </p>
 
@@ -93,6 +93,9 @@ export default async function ReferralPage({
       </section>
 
       <div className="flex flex-wrap gap-6 text-sm">
+        <Link href="/app/referral" className="font-medium text-neutral-900 underline">
+          {copy.dashboardCta}
+        </Link>
         <Link href="/faq" className="font-medium text-neutral-900 underline">
           {copy.faqCta}
         </Link>

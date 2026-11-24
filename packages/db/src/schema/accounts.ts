@@ -1,4 +1,4 @@
-import { index, integer, pgTable, text, uuid } from 'drizzle-orm/pg-core';
+import { index, integer, pgTable, text, uuid, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { plans } from './billing';
 import { timestamptz, timestamps } from './common';
 import { emailTokenKind, userRole } from './enums';
@@ -13,6 +13,25 @@ export const accounts = pgTable('accounts', {
   planId: text('plan_id').references(() => plans.id, { onDelete: 'set null' }),
   credits: integer('credits').notNull().default(0),
   trialUsedAt: timestamptz('trial_used_at'),
+  /**
+   * Персональный реферальный код: 8 символов алфавита `A–Z0–9`
+   * (`REFERRAL_CODE_LENGTH` и `REFERRAL_CODE_ALPHABET` в `@seobot/auth`).
+   *
+   * Значение выдаёт `registerAccount` — и только он: у колонки нет
+   * `$defaultFn`, чтобы генерация осталась в одном месте вместе с проверкой
+   * занятости. Аккаунт без кода — ошибка вставки, а не молча NULL: код
+   * участвует в чужих начислениях и обязан быть у каждого.
+   */
+  referralCode: text('referral_code').notNull().unique(),
+  /**
+   * Кто пригласил аккаунт — аккаунт же, а не человек: кредиты принадлежат
+   * аккаунту. NULL — пришли сами или код не распознан. Удалив пригласившего,
+   * приглашение не переписываем: `set null` лишь снимает вешалку, бонус
+   * остаётся в журнале `credit_transactions`.
+   */
+  referredBy: uuid('referred_by').references((): AnyPgColumn => accounts.id, {
+    onDelete: 'set null',
+  }),
   ...timestamps(),
 });
 

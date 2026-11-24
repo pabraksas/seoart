@@ -1,16 +1,29 @@
 /**
- * Регистрация: один шаг «аккаунт + пользователь-владелец + пробный кредит».
+ * Регистрация: «аккаунт + пользователь-владелец + пробный кредит», плюс
+ * реферальная кода — бонус обоим, если человек пришёл по чужой ссылке.
  *
  * Правило из раздела 9 дизайна: trial — 1 кредит без карты, но email обязан
  * подтверждаться, поэтому верификационный токен выпускаем сразу в той же
  * транзакции. Письмо отправляем уже после коммита: почта может лежать,
  * а зарегистрированный аккаунт не должен исчезать из-за SMTP.
+ *
+ * Реферальная часть (этап P5) живёт здесь же, а не в web: код аккаунта и
+ * начисления — это правило предметной области, а route handler обязан остаться
+ * тонким. Неверный код не мешает зарегистрироваться: человек всё равно
+ * становится клиентом, просто без бонуса.
  */
 
-import { eq } from 'drizzle-orm';
+import { randomBytes } from 'node:crypto';
+import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { sendVerificationEmail, VERIFICATION_TTL_HOURS } from '@seobot/agents';
-import { accounts, creditTransactions, emailTokens, users, type Db } from '@seobot/db';
+import {
+  accounts,
+  creditTransactions,
+  emailTokens,
+  users,
+  type Db,
+} from '@seobot/db';
 import { AppError } from '@seobot/shared';
 import { verificationLink } from './links';
 import { assertPasswordPolicy, hashPassword } from './password';
@@ -20,23 +33,81 @@ import { emailSchema, parseInput, passwordSchema } from './validation';
 /** Пробный кредит без карты (раздел 9 дизайна). */
 export const TRIAL_CREDIT = 1;
 
+/**
+ * Реферальный бонус: столько кредитов получает каждая из сторон — и тот, кто
+ * пригласил, и тот, кто пришёл по коду.
+ *
+ * Почему 5: пробный кредит (1) — одна статья, её хватает, чтобы посмотреть на
+ * результат, но не чтобы составить мнение о серии. Пять статей — минимальный
+ * пакет, в котором виден ритм блога; при этом бонус остаётся порядком меньше
+ * месячной выдачи платного тарифа, поэтому «нареистрировать» себя на тариф
+ * дешевле, чем заплатить. Число правится здесь и больше нигде: и в начислении,
+ * и в подсказках интерфейса оно берётся из этой константы.
+ */
+export const REFERRAL_BONUS_CREDITS = 5;
+
+/** Длина реферального кода, в символах. */
+export const REFERRAL_CODE_LENGTH = 8;
+
+/**
+ * Алфавит кода: прописные латинские буквы и цифры.
+ *
+ * Верхний регистр выбран не для красоты: кодовая фраза живёт в URL, в письмах
+ * и в сообщениях мессенджеров, где её набирают с телефона, а `I`/`l` и `0`/`O`
+ * разных регистров на многих шрифтах неразличимы. Строчный ввод при этом не
+ * ошибка — `normalizeReferralCode` приводит его к верхнему, так что человек
+ * может набрать код как слышит.
+ */
+export const REFERRAL_CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+
+/** Сколько раз подряд просить у генератора свободный код. */
+const REFERRAL_CODE_ATTEMPTS = 16;
+
+/** Код в запросе: `[A-Z0-9]` ровно `REFERRAL_CODE_LENGTH` символов. */
+const REFERRAL_CODE_RE = new RegExp(`^[${REFERRAL_CODE_ALPHABET}]{${REFERRAL_CODE_LENGTH}}$`);
+
+/** Контекст транзакции drizzle: тот же, что получает колбэк `db.transaction`. */
+type Transaction = Parameters<Parameters<Db['transaction']>[0]>[0];
+
 /** Данные регистрации. `accountName` — отображаемое имя клиента. */
 export interface RegisterInput {
   readonly email: string;
   readonly password: string;
   readonly accountName?: string;
+  /** Реферальный код из `?ref=` — может быть кривым или чужим. */
+  readonly referralCode?: string;
 }
+
+/**
+ * Что сталося с реферальной кодом.
+ *
+ * Отдельный тип, а не `boolean`: «кода не было», «код не похож на код» и
+ * «такого кода нет» — три разных ответа интерфейсу, и все три не являются
+ * ошибкой регистрации.
+ */
+export type ReferralOutcome =
+  | { readonly status: 'none' }
+  | { readonly status: 'invalid' }
+  | { readonly status: 'unknown'; readonly code: string }
+  | {
+      readonly status: 'applied';
+      readonly code: string;
+      readonly referrerAccountId: string;
+      readonly bonusCredits: number;
+    };
 
 /** Итог регистрации: id нужны вызывающему, чтобы поставить cookie или показать следующий шаг. */
 export interface RegisteredAccount {
   readonly userId: string;
   readonly accountId: string;
+  readonly referral: ReferralOutcome;
 }
 
 const registerInputSchema = z.object({
   email: emailSchema,
   password: passwordSchema,
   accountName: z.string().min(1, { error: 'имя аккаунта не может быть пустым' }).optional(),
+  referralCode: z.string().max(64, { error: 'код слишком длинный' }).optional(),
 });
 
 /** Имя аккаунта по умолчанию — домен почты: «acme.ru» для ivan@acme.ru. */
@@ -61,31 +132,207 @@ function insertedId(rows: readonly { readonly id: string }[], what: string): str
  * Ошибка Postgres «уникальность нарушена» (SQLSTATE 23505). Приходит и сама,
  * и обёрнутая в cause — смотрим оба варианта.
  */
-function isUniqueViolation(error: unknown): boolean {
-  const candidates: readonly unknown[] = [
-    error,
-    error instanceof Error ? error.cause : undefined,
-  ];
-  return candidates.some(
-    (candidate) =>
-      typeof candidate === 'object' &&
-      candidate !== null &&
-      (candidate as { code?: unknown }).code === '23505',
-  );
+function uniqueViolations(error: unknown): readonly unknown[] {
+  return [error, error instanceof Error ? error.cause : undefined];
+}
+
+/** Нарушена ли уникальность; `constraintName` — если нужно различить индексы. */
+function isUniqueViolation(error: unknown, constraintName?: string): boolean {
+  return uniqueViolations(error).some((candidate) => {
+    if (typeof candidate !== 'object' || candidate === null) {
+      return false;
+    }
+    const details = candidate as { code?: unknown; constraint?: unknown };
+    if (details.code !== '23505') {
+      return false;
+    }
+    if (constraintName === undefined) {
+      return true;
+    }
+    return typeof details.constraint === 'string' && details.constraint.includes(constraintName);
+  });
 }
 
 /**
- * Создаёт аккаунт, пользователя-владельца и пробный кредит.
+ * Реферальный код: 8 символов из `REFERRAL_CODE_ALPHABET`.
  *
- * @throws AppError('validation_error') — кривой email или короткий пароль.
- * @throws AppError('conflict') — email уже занят.
- * @throws AppError('external_service_error') — письмо не ушло.
+ * Источник случайности — `randomBytes`, а не `Math.random`: код — это ключ на
+ * чужие кредиты, и предсказать его не должен уметь никто, даже косвенно
+ * (сид от времени в `Math.random` предсказуем).
+ *
+ * Отбор честный: байт принимаем, только если он меньше 252 — это ближайшее
+ * кратное 36. Иначе символы в конце алфавита выпадали бы чуть реже, и коды
+ * были бы неровномерными.
  */
+export function generateReferralCode(): string {
+  const characters: string[] = [];
+  while (characters.length < REFERRAL_CODE_LENGTH) {
+    for (const byte of randomBytes(REFERRAL_CODE_LENGTH * 2)) {
+      if (byte >= 252) {
+        continue;
+      }
+      characters.push(REFERRAL_CODE_ALPHABET.charAt(byte % REFERRAL_CODE_ALPHABET.length));
+      if (characters.length === REFERRAL_CODE_LENGTH) {
+        break;
+      }
+    }
+  }
+  return characters.join('');
+}
+
+/**
+ * Приводим ввод человека к виду кода: обрезка пробелов и верхний регистр.
+ *
+ * Строчные буквы — не ошибка: человек мог набрать код с телефона или получить
+ * его в письме, где регистр съел шрифт. Всё остальное (дефисы, кириллица,
+ * лишняя длина) остаётся как есть — решает `isReferralCode`.
+ */
+export function normalizeReferralCode(raw: string | null | undefined): string {
+  if (raw === null || raw === undefined) {
+    return '';
+  }
+  return raw.trim().toUpperCase();
+}
+
+/** Похожа ли строка на код: длина и алфавит. Пустая строка — не код. */
+export function isReferralCode(raw: string | null | undefined): boolean {
+  return REFERRAL_CODE_RE.test(normalizeReferralCode(raw));
+}
+
+/**
+ * Чем читают код: подключение или уже открытая транзакция. Запрос один и тот
+ * же, а типы drizzle у них разные, поэтому в параметре оставляем только
+ * `select` — единственное, чем пользуетесь.
+ */
+type CodeReader = Pick<Transaction, 'select'>;
+
+/** Строка «аккаунт с таким кодом» или пустой список. Код уже проверен форматом. */
+function findAccountByCode(
+  reader: CodeReader,
+  code: string,
+): Promise<readonly { readonly id: string }[]> {
+  return reader
+    .select({ id: accounts.id })
+    .from(accounts)
+    .where(eq(accounts.referralCode, code))
+    .limit(1);
+}
+
+/**
+ * Судьба кода для интерфейса: `none` | `invalid` | `unknown` | `applied`.
+ *
+ * Читает базу, но ничего не пишет — этой же функцией пользуется страница
+ * `/register`, чтобы сказать «код незнаком» до отправки формы, а не после.
+ */
+export async function resolveReferralCode(
+  db: Db,
+  raw: string | null | undefined,
+): Promise<ReferralOutcome> {
+  const prepared = prepareReferralCode(raw);
+  if ('outcome' in prepared) {
+    return prepared.outcome;
+  }
+
+  const rows = await findAccountByCode(db, prepared.code);
+  return outcomeFromRows(rows, prepared.code);
+}
+
+/**
+ * Тот же разбор, но внутри чужой транзакции — так регистрация видит
+ * пригласившего в том же снимке базы, в котором ему начисляет бонус.
+ */
+async function resolveReferralCodeTx(
+  tx: Transaction,
+  raw: string | null | undefined,
+): Promise<ReferralOutcome> {
+  const prepared = prepareReferralCode(raw);
+  if ('outcome' in prepared) {
+    return prepared.outcome;
+  }
+
+  const rows = await findAccountByCode(tx, prepared.code);
+  return outcomeFromRows(rows, prepared.code);
+}
+
+/**
+ * Вердикт по одной строке запроса «аккаунт с таким кодом».
+ * `code` — уже нормализованный и проверенный по формату.
+ */
+function outcomeFromRows(
+  rows: readonly { readonly id: string }[],
+  code: string,
+): ReferralOutcome {
+  const referrer = rows[0];
+  if (referrer === undefined) {
+    return { status: 'unknown', code };
+  }
+  return {
+    status: 'applied',
+    code,
+    referrerAccountId: referrer.id,
+    bonusCredits: REFERRAL_BONUS_CREDITS,
+  };
+}
+
+/**
+ * Разбор ввода до обращения к базе: пустая строка и «не формат» решаются без
+ * запроса. Одновременно это единственный путь, которым код попадает в
+ * запрос — параметром `like`/`eq` идёт только то, что прошло `isReferralCode`.
+ */
+function prepareReferralCode(
+  raw: string | null | undefined,
+): { readonly code: string } | { readonly outcome: ReferralOutcome } {
+  const code = normalizeReferralCode(raw);
+  if (code === '') {
+    return { outcome: { status: 'none' } };
+  }
+  if (!isReferralCode(code)) {
+    return { outcome: { status: 'invalid' } };
+  }
+  return { code };
+}
+
+/**
+ * Свободный код для нового аккаунта.
+ *
+ * Проверка «занято ли» внутри той же транзакции, что и вставка: отдельный
+ * индекс `accounts_referral_code_unique` всё равно остаётся последней
+ * инстанцией на случай гонки двух регистраций с одним и тем же случайным
+ * кодом.
+ */
+async function pickReferralCode(tx: Transaction): Promise<string> {
+  for (let attempt = 0; attempt < REFERRAL_CODE_ATTEMPTS; attempt += 1) {
+    const candidate = generateReferralCode();
+    const taken = await tx
+      .select({ id: accounts.id })
+      .from(accounts)
+      .where(eq(accounts.referralCode, candidate))
+      .limit(1);
+    if (taken[0] === undefined) {
+      return candidate;
+    }
+  }
+
+  throw new AppError('internal_error', 'Не удалось выдать реферальный код');
+}
+
 /** Необязательные детали: origin запроса для ссылки в письме. */
 export interface RegisterOptions {
   readonly origin?: string;
 }
 
+/**
+ * Создаёт аккаунт, пользователя-владельца и пробный кредит; если код признан —
+ * начисляет реферальный бонус обеим сторонам.
+ *
+ * Всё в одной транзакции: бонус «пригласившему без новичка» или наоборот
+ * означает расход между `accounts.credits` и журналом `credit_transactions`,
+ * а этот журнал — единственный способ разобрать спор о списаниях.
+ *
+ * @throws AppError('validation_error') — кривой email или короткий пароль.
+ * @throws AppError('conflict') — email уже занят.
+ * @throws AppError('external_service_error') — письмо не ушло.
+ */
 export async function registerAccount(
   db: Db,
   input: RegisterInput,
@@ -114,9 +361,19 @@ export async function registerAccount(
         throw new AppError('conflict', 'Аккаунт с таким email уже существует');
       }
 
+      const referral = await resolveReferralCodeTx(tx, data.referralCode);
+      const referrerAccountId = referral.status === 'applied' ? referral.referrerAccountId : null;
+      const bonus = referrerAccountId === null ? 0 : REFERRAL_BONUS_CREDITS;
+      const referralCode = await pickReferralCode(tx);
+
       const accountRow = await tx
         .insert(accounts)
-        .values({ name: accountName, credits: TRIAL_CREDIT })
+        .values({
+          name: accountName,
+          credits: TRIAL_CREDIT + bonus,
+          referralCode,
+          referredBy: referrerAccountId,
+        })
         .returning({ id: accounts.id });
       const accountId = insertedId(accountRow, 'аккаунт');
 
@@ -129,6 +386,23 @@ export async function registerAccount(
       await tx
         .insert(creditTransactions)
         .values({ accountId, delta: TRIAL_CREDIT, reason: 'grant' });
+
+      if (referrerAccountId !== null) {
+        // Новичку — своей строкой журнала: пробный кредит и бонус — разные
+        // события, и в разборе «откуда у меня 6 кредитов» они должны читаться.
+        await tx
+          .insert(creditTransactions)
+          .values({ accountId, delta: bonus, reason: 'grant' });
+        // Пригласившему — бонус в баланс и та же строка в его журнал.
+        await tx
+          .update(accounts)
+          .set({ credits: sql`${accounts.credits} + ${bonus}` })
+          .where(eq(accounts.id, referrerAccountId));
+        await tx
+          .insert(creditTransactions)
+          .values({ accountId: referrerAccountId, delta: bonus, reason: 'grant' });
+      }
+
       await tx.insert(emailTokens).values({
         userId,
         kind: 'verify',
@@ -136,9 +410,14 @@ export async function registerAccount(
         expiresAt: tokenExpiresAt,
       });
 
-      return { userId, accountId };
+      return { userId, accountId, referral };
     })
     .catch((error: unknown) => {
+      // Коллизия случайного кода — не «email занят»: человек не должен видеть
+      // ошибку про ящик, который он только что придумал.
+      if (isUniqueViolation(error, 'referral_code')) {
+        throw new AppError('internal_error', 'Не удалось выдать реферальный код');
+      }
       if (isUniqueViolation(error)) {
         throw new AppError('conflict', 'Аккаунт с таким email уже существует');
       }

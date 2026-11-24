@@ -21,6 +21,7 @@ export async function POST(request: NextRequest): Promise<Response> {
         email: fields.email ?? '',
         password: fields.password ?? '',
         accountName: fields.accountName,
+        referralCode: fields.referralCode,
       },
       { origin: publicOrigin(request) },
     );
@@ -28,7 +29,15 @@ export async function POST(request: NextRequest): Promise<Response> {
     return ok(
       request,
       '/login?registered=1',
-      { userId: created.userId, accountId: created.accountId },
+      {
+        userId: created.userId,
+        accountId: created.accountId,
+        // Что сталося с `?ref=`: none | invalid | unknown | applied. Неверный
+        // код не отменяет регистрацию, но клиент обязан увидеть, что бонуса
+        // не будет.
+        referral: created.referral.status,
+        referralBonus: created.referral.status === 'applied' ? created.referral.bonusCredits : 0,
+      },
     );
   } catch (error) {
     return fail(request, error, '/register');
