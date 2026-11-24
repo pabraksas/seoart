@@ -36,6 +36,13 @@
       "when": 1795512168398,
       "tag": "0004_heavy_night_thrasher",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795526204359,
+      "tag": "0005_tough_hellfire_club",
+      "breakpoints": true
     }
   ]
 }
