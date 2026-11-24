@@ -1,0 +1,611 @@
+/**
+ * Тесты `lib/billing.ts` — разбор тела, выбор HTTP-кодов, SQL-запросы и
+ * применение webhook-событий. Базы и сети нет: `SqlExecutor` подменяется
+ * заглушкой, провайдер — объектом с нужными полями.
+ *
+ * Что проверяется в первую очередь (правила, а не механика):
+ *  - сумма и кредиты берутся из строки плана, а не из тела запроса;
+ *  - при пустом ключе нет ни запроса к Stripe, ни записи в базу;
+ *  - повтор события не начисляет кредиты второй раз;
+ *  - отмена не возвращает кредиты и не трогает баланс.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { AppError } from '@seobot/shared';
+import type { BillingProvider, BillingWebhookEvent } from '@seobot/shared';
+
+import {
+  applyBillingEvent,
+  billingBaseUrl,
+  CHECKOUT_HTTP,
+  formatDateTime,
+  getAccountBilling,
+  getBillingPlan,
+  isFreePlanPrice,
+  listBillingPlans,
+  parseCheckoutBody,
+  sqlOf,
+  startCheckout,
+  toIso,
+  toStatus,
+  usdLabel,
+  type SqlExecutor,
+} from './billing';
+
+const ACCOUNT_ID = '8f14e45f-ceea-467a-a2a1-1c0c1f0f0f0f';
+
+// ── Заглушка базы ────────────────────────────────────────────────────────────
+
+interface SqlCall {
+  readonly text: string;
+  readonly values: readonly unknown[];
+}
+
+type Responder = (text: string, values: readonly unknown[]) => unknown[];
+
+/** Текст запроса из tagged-template с позиционными параметрами `$1…`. */
+function render(strings: TemplateStringsArray): string {
+  return strings.raw.join('$?');
+}
+
+function createFakeSql(respond: Responder): { calls: SqlCall[]; sql: SqlExecutor } {
+  const calls: SqlCall[] = [];
+
+  const sql = ((strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
+    const text = render(strings);
+    calls.push({ text, values });
+    return Promise.resolve(respond(text, values));
+  }) as SqlExecutor;
+
+  sql.begin = <T>(handler: (tx: SqlExecutor) => Promise<T>): Promise<T> => handler(sql);
+  return { calls, sql };
+}
+
+const has = (calls: readonly SqlCall[], needle: string): boolean =>
+  calls.some((call) => call.text.includes(needle));
+
+const planRows = [
+  {
+    id: 'free',
+    name: 'Free',
+    price_usd: '0.00',
+    credits_per_period: 1,
+    max_projects: 1,
+  },
+  {
+    id: 'starter',
+    name: 'Starter',
+    price_usd: '49.00',
+    credits_per_period: 30,
+    max_projects: 1,
+  },
+];
+
+// ── Тело запроса ─────────────────────────────────────────────────────────────
+
+describe('parseCheckoutBody', () => {
+  it('принимает planId и срезает пробелы', () => {
+    expect(parseCheckoutBody({ planId: ' growth ' })).toEqual({ ok: true, planId: 'growth' });
+  });
+
+  it('не объект и массив → invalid_body', () => {
+    expect(parseCheckoutBody(null)).toEqual({ ok: false, code: 'invalid_body' });
+    expect(parseCheckoutBody('growth')).toEqual({ ok: false, code: 'invalid_body' });
+    expect(parseCheckoutBody(['growth'])).toEqual({ ok: false, code: 'invalid_body' });
+  });
+
+  it('planId не строка, пустой или с мусором → plan_id', () => {
+    expect(parseCheckoutBody({})).toEqual({ ok: false, code: 'plan_id' });
+    expect(parseCheckoutBody({ planId: 42 })).toEqual({ ok: false, code: 'plan_id' });
+    expect(parseCheckoutBody({ planId: '   ' })).toEqual({ ok: false, code: 'plan_id' });
+    expect(parseCheckoutBody({ planId: 'growth; DROP TABLE plans' })).toEqual({
+      ok: false,
+      code: 'plan_id',
+    });
+    expect(parseCheckoutBody({ planId: 'x'.repeat(65) })).toEqual({ ok: false, code: 'plan_id' });
+  });
+});
+
+describe('CHECKOUT_HTTP', () => {
+  it('пустой ключ — 503 billing_not_configured', () => {
+    expect(CHECKOUT_HTTP.not_configured).toEqual({
+      status: 503,
+      code: 'billing_not_configured',
+    });
+  });
+
+  it('отказы различимы по коду: план, продажа, провайдер, тело', () => {
+    expect(CHECKOUT_HTTP.plan_not_found.status).toBe(404);
+    expect(CHECKOUT_HTTP.plan_not_sellable.status).toBe(400);
+    expect(CHECKOUT_HTTP.provider_error.status).toBe(502);
+    expect(CHECKOUT_HTTP.invalid_body.code).toBe('invalid_body');
+  });
+});
+
+// ── Приведение значений ──────────────────────────────────────────────────────
+
+describe('toIso / toStatus', () => {
+  it('Date, epoch-секунды и ISO → одна и та же строка', () => {
+    expect(toIso(new Date('2026-12-01T00:00:00.000Z'))).toBe('2026-12-01T00:00:00.000Z');
+    expect(toIso('2026-12-01T00:00:00.000Z')).toBe('2026-12-01T00:00:00.000Z');
+    expect(toIso(1750000000)).toBe('2025-06-15T15:06:40.000Z');
+  });
+
+  it('пустое, битое и null → null', () => {
+    expect(toIso(null)).toBeNull();
+    expect(toIso('')).toBeNull();
+    expect(toIso('не дата')).toBeNull();
+  });
+
+  it('неизвестный статус → incomplete', () => {
+    expect(toStatus('active')).toBe('active');
+    expect(toStatus('past_due')).toBe('past_due');
+    expect(toStatus('canceled')).toBe('canceled');
+    expect(toStatus('полная_свобода')).toBe('incomplete');
+    expect(toStatus(null)).toBe('incomplete');
+  });
+});
+
+describe('usdLabel / isFreePlanPrice / formatDateTime', () => {
+  it('цена без лишних нулей', () => {
+    expect(usdLabel('49.00')).toBe('$49');
+    expect(usdLabel('9.99')).toBe('$9.99');
+    expect(usdLabel('0')).toBe('$0');
+    expect(usdLabel('—')).toBe('');
+  });
+
+  it('нулевая цена — бесплатный план', () => {
+    expect(isFreePlanPrice('0.00')).toBe(true);
+    expect(isFreePlanPrice('49')).toBe(false);
+    expect(isFreePlanPrice('мусор')).toBe(false);
+  });
+
+  it('дата форматируется, битая — пустая строка', () => {
+    expect(formatDateTime('2026-12-01T10:30:00.000Z', 'en')).toContain('2026');
+    expect(formatDateTime(null, 'ru')).toBe('');
+    expect(formatDateTime('не дата', 'ru')).toBe('');
+  });
+});
+
+describe('billingBaseUrl', () => {
+  it('хост запроса важнее APP_URL — возврат из оплаты ведёт на тот же хост', () => {
+    expect(
+      billingBaseUrl({
+        headers: {
+          get: (name: string) =>
+            name === 'x-forwarded-host' ? 'tunnel.example' : name === 'x-forwarded-proto' ? 'https' : null,
+        },
+      }),
+    ).toBe('https://tunnel.example');
+  });
+
+  it('без заголовков — APP_URL, иначе локальный адрес', () => {
+    const previous = process.env.APP_URL;
+    process.env.APP_URL = 'https://app.seobot.local';
+    expect(billingBaseUrl({ headers: { get: () => null } })).toBe('https://app.seobot.local');
+
+    process.env.APP_URL = '';
+    expect(billingBaseUrl({ headers: { get: () => null } })).toBe('http://localhost:3000');
+
+    if (previous === undefined) {
+      delete process.env.APP_URL;
+    } else {
+      process.env.APP_URL = previous;
+    }
+  });
+});
+
+// ── Планы и состояние аккаунта ───────────────────────────────────────────────
+
+describe('listBillingPlans / getBillingPlan', () => {
+  it('читает только активные планы по возрастанию цены', async () => {
+    const { calls, sql } = createFakeSql(() => planRows);
+    const plans = await listBillingPlans(sql);
+
+    expect(calls[0]?.text).toContain('FROM plans');
+    expect(calls[0]?.text).toContain('is_active = true');
+    expect(calls[0]?.text).toContain('ORDER BY price_usd ASC');
+    expect(plans).toEqual([
+      { id: 'free', name: 'Free', priceUsd: '0.00', creditsPerPeriod: 1, maxProjects: 1 },
+      { id: 'starter', name: 'Starter', priceUsd: '49.00', creditsPerPeriod: 30, maxProjects: 1 },
+    ]);
+  });
+
+  it('один план по id; нет строки — null', async () => {
+    const found = createFakeSql(() => [planRows[1]]);
+    expect(await getBillingPlan(found.sql, 'starter')).toMatchObject({
+      id: 'starter',
+      creditsPerPeriod: 30,
+    });
+    expect(found.calls[0]?.values).toEqual(['starter']);
+
+    const missing = createFakeSql(() => []);
+    expect(await getBillingPlan(missing.sql, 'ghost')).toBeNull();
+  });
+});
+
+describe('getAccountBilling', () => {
+  it('кредиты, подписка и история одним чтением', async () => {
+    const { sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 12, plan_id: 'starter' }];
+      }
+      if (text.includes('FROM subscriptions')) {
+        return [
+          {
+            provider: 'stripe',
+            status: 'active',
+            plan_id: 'starter',
+            current_period_end: new Date('2026-12-01T00:00:00.000Z'),
+            credits_snapshot: 30,
+          },
+        ];
+      }
+      return [
+        {
+          id: 'tx-1',
+          delta: 30,
+          reason: 'grant',
+          created_at: new Date('2026-11-01T00:00:00.000Z'),
+        },
+      ];
+    });
+
+    const billing = await getAccountBilling(sql, ACCOUNT_ID);
+
+    expect(billing.credits).toBe(12);
+    expect(billing.planId).toBe('starter');
+    expect(billing.subscription).toEqual({
+      provider: 'stripe',
+      status: 'active',
+      planId: 'starter',
+      currentPeriodEnd: '2026-12-01T00:00:00.000Z',
+      creditsSnapshot: 30,
+    });
+    expect(billing.transactions).toEqual([
+      { id: 'tx-1', delta: 30, reason: 'grant', createdAt: '2026-11-01T00:00:00.000Z' },
+    ]);
+  });
+
+  it('пустая база: нули и null, без исключений', async () => {
+    const { sql } = createFakeSql(() => []);
+    const billing = await getAccountBilling(sql, ACCOUNT_ID);
+
+    expect(billing).toMatchObject({ credits: 0, planId: null, subscription: null });
+    expect(billing.transactions).toEqual([]);
+  });
+});
+
+// ── Checkout ─────────────────────────────────────────────────────────────────
+
+/** Провайдер-заглушка: считает вызовы и отвечает как попросили. */
+function fakeProvider(
+  behavior:
+    | { readonly ready: false }
+    | { readonly ready: true; readonly ok?: { url: string; sessionId: string } }
+    | { readonly ready: true; readonly failure: Error },
+): BillingProvider & { calls: unknown[] } {
+  const calls: unknown[] = [];
+  return {
+    id: 'stripe',
+    checkoutReady: behavior.ready,
+    webhookReady: behavior.ready,
+    calls,
+    createCheckoutSession: async (request) => {
+      calls.push(request);
+      if (!behavior.ready) {
+        throw new AppError('external_service_error', 'STRIPE_SECRET_KEY не задан');
+      }
+      if ('failure' in behavior) {
+        throw behavior.failure;
+      }
+      if ('ok' in behavior && behavior.ok !== undefined) {
+        return behavior.ok;
+      }
+      return { sessionId: 'cs_test_1', url: 'https://checkout.stripe.com/pay/cs_test_1' };
+    },
+    handleWebhook: async () => {
+      throw new AppError('validation_error', 'не используется');
+    },
+  };
+}
+
+const COMMAND = {
+  accountId: ACCOUNT_ID,
+  email: 'owner@example.com',
+  planId: 'starter',
+  appUrl: 'http://localhost:3000',
+};
+
+describe('startCheckout', () => {
+  it('пустой ключ: 503-состояние и ни одного запроса в базу', async () => {
+    const { calls, sql } = createFakeSql(() => []);
+    const outcome = await startCheckout(sql, fakeProvider({ ready: false }), COMMAND);
+
+    expect(outcome.kind).toBe('not_configured');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('плана нет в сетке → plan_not_found', async () => {
+    const { sql } = createFakeSql(() => []);
+    const outcome = await startCheckout(
+      sql,
+      fakeProvider({ ready: true }),
+      { ...COMMAND, planId: 'ghost' },
+    );
+    expect(outcome.kind).toBe('plan_not_found');
+  });
+
+  it('бесплатный план не оформляют через оплату', async () => {
+    const { calls, sql } = createFakeSql(() => [planRows[0]]);
+    const outcome = await startCheckout(sql, fakeProvider({ ready: true }), {
+      ...COMMAND,
+      planId: 'free',
+    });
+
+    expect(outcome.kind).toBe('plan_not_sellable');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('сумма и название — из строки плана, а не из тела запроса', async () => {
+    const provider = fakeProvider({ ready: true });
+    const { sql } = createFakeSql(() => [planRows[1]]);
+
+    const outcome = await startCheckout(sql, provider, {
+      ...COMMAND,
+      planId: 'STARTER '.trim().toLowerCase(),
+    });
+
+    expect(outcome).toMatchObject({ kind: 'ok', url: 'https://checkout.stripe.com/pay/cs_test_1' });
+    expect(provider.calls[0]).toMatchObject({
+      planId: 'starter',
+      planName: 'Starter',
+      priceUsd: '49.00',
+      accountId: ACCOUNT_ID,
+      email: 'owner@example.com',
+      appUrl: 'http://localhost:3000',
+    });
+  });
+
+  it('отказ провайдера → provider_error с его сообщением', async () => {
+    const { sql } = createFakeSql(() => [planRows[1]]);
+    const outcome = await startCheckout(
+      sql,
+      fakeProvider({ ready: true, failure: new AppError('external_service_error', 'Card declined') }),
+      COMMAND,
+    );
+
+    expect(outcome.kind).toBe('provider_error');
+    expect(outcome.kind === 'provider_error' && outcome.message).toBe('Card declined');
+  });
+});
+
+// ── Применение событий ───────────────────────────────────────────────────────
+
+function webhookEvent(patch: Partial<BillingWebhookEvent> = {}): BillingWebhookEvent {
+  return {
+    kind: 'activate',
+    eventId: 'evt_1',
+    eventType: 'checkout.session.completed',
+    provider: 'stripe',
+    providerRef: 'sub_1',
+    accountId: ACCOUNT_ID,
+    planId: 'starter',
+    customerRef: 'cus_1',
+    status: 'active',
+    currentPeriodEnd: '2026-12-01T00:00:00.000Z',
+    ...patch,
+  };
+}
+
+describe('applyBillingEvent', () => {
+  it('чужое событие — игнор, база не тронута', async () => {
+    const { calls, sql } = createFakeSql(() => []);
+    const result = await applyBillingEvent(sql, webhookEvent({ kind: 'ignored' }));
+
+    expect(result).toEqual({ kind: 'ignored' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('аккаунт не найден ни в metadata, ни по подписке → unresolved', async () => {
+    const { calls, sql } = createFakeSql(() => []);
+    const result = await applyBillingEvent(sql, webhookEvent());
+
+    expect(result).toEqual({ kind: 'unresolved' });
+    expect(has(calls, 'FROM accounts')).toBe(true);
+    expect(has(calls, 'FROM subscriptions')).toBe(true);
+    expect(has(calls, 'UPDATE accounts')).toBe(false);
+  });
+
+  it('оплата нового тарифа: upsert подписки, кредиты из плана, строка журнала', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
+        return [{ id: ACCOUNT_ID }];
+      }
+      if (text.includes('FROM subscriptions')) {
+        return [];
+      }
+      if (text.includes('FROM plans')) {
+        return [planRows[1]];
+      }
+      if (text.includes('FOR UPDATE')) {
+        return [{ credits: 4 }];
+      }
+      return [];
+    });
+
+    const result = await applyBillingEvent(sql, webhookEvent());
+
+    expect(result).toEqual({ kind: 'granted', delta: 30, balance: 34 });
+    expect(has(calls, 'INSERT INTO subscriptions')).toBe(true);
+    expect(has(calls, 'ON CONFLICT (provider_ref)')).toBe(true);
+    expect(has(calls, 'FOR UPDATE')).toBe(true);
+    expect(has(calls, 'UPDATE accounts')).toBe(true);
+    expect(has(calls, "INSERT INTO credit_transactions")).toBe(true);
+
+    const insert = calls.find((call) => call.text.includes('INSERT INTO credit_transactions'));
+    expect(insert?.values).toEqual([ACCOUNT_ID, 30]);
+  });
+
+  it('повтор события за тот же период — дубликат, без списаний и начислений', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
+        return [{ id: ACCOUNT_ID }];
+      }
+      if (text.includes('FROM subscriptions')) {
+        return [
+          {
+            provider: 'stripe',
+            status: 'active',
+            plan_id: 'starter',
+            current_period_end: new Date('2026-12-01T00:00:00.000Z'),
+            credits_snapshot: 30,
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await applyBillingEvent(sql, webhookEvent());
+
+    expect(result).toEqual({ kind: 'duplicate' });
+    expect(has(calls, 'UPDATE accounts')).toBe(false);
+    expect(has(calls, 'INSERT INTO')).toBe(false);
+  });
+
+  it('продление на новый период начисляет ещё раз', async () => {
+    const { sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
+        return [{ id: ACCOUNT_ID }];
+      }
+      if (text.includes('FROM subscriptions')) {
+        return [
+          {
+            provider: 'stripe',
+            status: 'active',
+            plan_id: 'starter',
+            current_period_end: new Date('2026-11-01T00:00:00.000Z'),
+            credits_snapshot: 30,
+          },
+        ];
+      }
+      if (text.includes('FROM plans')) {
+        return [planRows[1]];
+      }
+      if (text.includes('FOR UPDATE')) {
+        return [{ credits: 5 }];
+      }
+      return [];
+    });
+
+    const result = await applyBillingEvent(
+      sql,
+      webhookEvent({ kind: 'renew', eventType: 'invoice.payment_succeeded' }),
+    );
+
+    expect(result).toMatchObject({ kind: 'granted', delta: 30, balance: 35 });
+  });
+
+  it('отмена: подписка canceled, кредиты не возвращаются', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
+        return [{ id: ACCOUNT_ID }];
+      }
+      if (text.includes('FROM subscriptions')) {
+        return [
+          {
+            provider: 'stripe',
+            status: 'active',
+            plan_id: 'starter',
+            current_period_end: new Date('2026-12-01T00:00:00.000Z'),
+            credits_snapshot: 30,
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await applyBillingEvent(
+      sql,
+      webhookEvent({ kind: 'cancel', eventType: 'customer.subscription.deleted', status: 'canceled' }),
+    );
+
+    expect(result).toEqual({ kind: 'canceled' });
+    expect(has(calls, "SET status = 'canceled'")).toBe(true);
+    expect(has(calls, 'UPDATE accounts')).toBe(false);
+    expect(has(calls, 'INSERT INTO credit_transactions')).toBe(false);
+  });
+
+  it('аккаунт из metadata мёртв, но подписка известна → начисляем её владельцу', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
+        return [];
+      }
+      if (text.includes('FROM subscriptions')) {
+        return [{ account_id: ACCOUNT_ID }];
+      }
+      if (text.includes('FROM plans')) {
+        return [planRows[1]];
+      }
+      if (text.includes('FOR UPDATE')) {
+        return [{ credits: 0 }];
+      }
+      return [];
+    });
+
+    const result = await applyBillingEvent(
+      sql,
+      webhookEvent({ accountId: '00000000-0000-4000-8000-000000000000' }),
+    );
+
+    expect(result).toMatchObject({ kind: 'granted', delta: 30, balance: 30 });
+    const update = calls.find((call) => call.text.includes('UPDATE accounts'));
+    expect(update?.values).toContain(ACCOUNT_ID);
+  });
+
+  it('известный тариф отдаёт свои кредиты; неизвестный — ни одного', async () => {
+    const unknown = createFakeSql((text) => {
+      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
+        return [{ id: ACCOUNT_ID }];
+      }
+      if (text.includes('FOR UPDATE')) {
+        return [{ credits: 7 }];
+      }
+      return [];
+    });
+
+    const result = await applyBillingEvent(unknown.sql, webhookEvent({ planId: 'ghost' }));
+
+    expect(result).toEqual({ kind: 'granted', delta: 0, balance: 7 });
+    expect(has(unknown.calls, 'INSERT INTO credit_transactions')).toBe(false);
+    expect(has(unknown.calls, 'ON CONFLICT (provider_ref)')).toBe(true);
+  });
+
+  it('событие без provider_ref не начисляет: нечем опознать повтор', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
+        return [{ id: ACCOUNT_ID }];
+      }
+      return [];
+    });
+
+    const result = await applyBillingEvent(sql, webhookEvent({ providerRef: null }));
+
+    expect(result).toEqual({ kind: 'unresolved' });
+    expect(has(calls, 'UPDATE accounts')).toBe(false);
+  });
+});
+
+describe('sqlOf', () => {
+  it('возвращает исполнителя с транзакцией', () => {
+    const executor = sqlOf({
+      $client: Object.assign(async () => [], {
+        begin: async (handler: (tx: unknown) => unknown) => handler(null),
+      }),
+    } as unknown as Parameters<typeof sqlOf>[0]);
+
+    expect(typeof executor).toBe('function');
+    expect(typeof executor.begin).toBe('function');
+  });
+});

@@ -1,0 +1,616 @@
+/**
+ * Биллинг для web: тарифная сетка, checkout и применение webhook-событий к базе.
+ *
+ * Разделение ответственности (ADR 0005): правила «что сделать с событием» живут
+ * в `@seobot/shared` (`decideBillingAction`), здесь только SQL — чтение планов,
+ * upsert подписки, начисление кредитов. Роуты лишь оркестрируют: приняли тело →
+ * спросили провайдера → отдали результат.
+ *
+ * База — сырой SQL через `db.$client` (как в остальных lib-модулях web).
+ * Единственная граница типов — `sqlOf`: наружу отдаём узкий `SqlExecutor`,
+ * который подменяется заглушкой в тестах, поэтому запросы проверяются без БД.
+ */
+
+import type { Db } from '@seobot/db';
+import {
+  BILLING_PROVIDER,
+  createEventLedger,
+  decideBillingAction,
+  isAppError,
+  priceUsdToCents,
+  type BillingProvider,
+  type BillingWebhookEvent,
+  type SubscriptionStatus,
+} from '@seobot/shared';
+
+import { isUuid, toInt } from './admin-data';
+import { publicOrigin } from './public-origin';
+
+/** Сколько движений кредита показывать на странице биллинга. */
+export const HISTORY_LIMIT = 8;
+
+/**
+ * Формат `planId`: slug или короткий id из БД.
+ *
+ * Строгий набор планов здесь не проверяем — тарифная сетка живёт в БД и
+ * меняется без релиза; ограничиваемся алфавитом и длиной, чтобы в SQL и в
+ * metadata Stripe не уехал мусор.
+ */
+const PLAN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+// ── Доступ к базе ────────────────────────────────────────────────────────────
+
+/**
+ * Узкий слой SQL: один tagged-template и транзакция.
+ *
+ * Под него подходит `db.$client` (postgres.js) и заглушка из тестов: тесты
+ * видят текст запроса и параметры, БД для них не нужна.
+ */
+export interface SqlExecutor {
+  <T = Record<string, unknown>>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T[]>;
+  begin<T>(handler: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+}
+
+/**
+ * Адаптер `db.$client` → `SqlExecutor`.
+ *
+ * Единственное место, где типы postgres.js встречаются с нашим интерфейсом:
+ * сигнатуры совместимы по смыслу, но вывести это типами нельзя — поэтому
+ * каст здесь и только здесь.
+ */
+export function sqlOf(db: Db): SqlExecutor {
+  return db.$client as unknown as SqlExecutor;
+}
+
+// ── Приведение значений из postgres.js ───────────────────────────────────────
+
+/** ISO-строка из `Date` / epoch-секунд / ISO-строки; пустое → `null`. */
+export function toIso(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === '') {
+    return null;
+  }
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? null : raw.toISOString();
+  }
+  if (typeof raw === 'number') {
+    return new Date(raw * 1000).toISOString();
+  }
+  const parsed = new Date(String(raw));
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+/** Строгий статус подписки: неизвестное значение — `incomplete`. */
+export function toStatus(raw: unknown): SubscriptionStatus {
+  const value = typeof raw === 'string' ? raw : '';
+  return value === 'active' || value === 'past_due' || value === 'canceled'
+    ? value
+    : 'incomplete';
+}
+
+// ── Планы ────────────────────────────────────────────────────────────────────
+
+/** План из `plans`: цена numeric(10,2) приходит строкой. */
+export interface Plan {
+  readonly id: string;
+  readonly name: string;
+  readonly priceUsd: string;
+  readonly creditsPerPeriod: number;
+  readonly maxProjects: number;
+}
+
+interface PlanRow {
+  readonly id: string;
+  readonly name: string;
+  readonly price_usd: unknown;
+  readonly credits_per_period: unknown;
+  readonly max_projects: unknown;
+}
+
+function toPlan(row: PlanRow): Plan {
+  return {
+    id: row.id,
+    name: row.name,
+    priceUsd: String(row.price_usd ?? '0'),
+    creditsPerPeriod: toInt(row.credits_per_period),
+    maxProjects: toInt(row.max_projects),
+  };
+}
+
+/** Активные планы по возрастанию цены — тот же порядок, что на `/pricing`. */
+export async function listBillingPlans(sql: SqlExecutor): Promise<Plan[]> {
+  const rows = await sql<PlanRow>`
+    SELECT id, name, price_usd, credits_per_period, max_projects
+    FROM plans
+    WHERE is_active = true
+    ORDER BY price_usd ASC, id ASC
+  `;
+  return rows.map(toPlan);
+}
+
+/** Один активный план или `null`. */
+export async function getBillingPlan(sql: SqlExecutor, planId: string): Promise<Plan | null> {
+  const rows = await sql<PlanRow>`
+    SELECT id, name, price_usd, credits_per_period, max_projects
+    FROM plans
+    WHERE is_active = true AND id = ${planId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  return row === undefined ? null : toPlan(row);
+}
+
+// ── Состояние биллинга аккаунта ──────────────────────────────────────────────
+
+export interface SubscriptionView {
+  readonly provider: string;
+  readonly status: SubscriptionStatus;
+  readonly planId: string | null;
+  readonly currentPeriodEnd: string | null;
+  readonly creditsSnapshot: number | null;
+}
+
+export interface CreditTransactionView {
+  readonly id: string;
+  readonly delta: number;
+  readonly reason: string;
+  readonly createdAt: string;
+}
+
+export interface AccountBilling {
+  readonly credits: number;
+  readonly planId: string | null;
+  readonly subscription: SubscriptionView | null;
+  readonly transactions: readonly CreditTransactionView[];
+}
+
+interface AccountRow {
+  readonly credits: unknown;
+  readonly plan_id: string | null;
+}
+
+interface SubscriptionRow {
+  readonly provider: string;
+  readonly status: unknown;
+  readonly plan_id: string | null;
+  readonly current_period_end: unknown;
+  readonly credits_snapshot: unknown;
+}
+
+interface TransactionRow {
+  readonly id: string;
+  readonly delta: unknown;
+  readonly reason: unknown;
+  readonly created_at: unknown;
+}
+
+/** Активная (или последняя) подписка аккаунта в Stripe. */
+async function loadSubscription(
+  sql: SqlExecutor,
+  accountId: string,
+  providerRef: string | null,
+): Promise<SubscriptionView | null> {
+  const rows =
+    providerRef === null
+      ? await sql<SubscriptionRow>`
+          SELECT provider, status, plan_id, current_period_end, credits_snapshot
+          FROM subscriptions
+          WHERE account_id = ${accountId} AND provider = ${BILLING_PROVIDER}
+          ORDER BY created_at DESC
+          LIMIT 1
+        `
+      : await sql<SubscriptionRow>`
+          SELECT provider, status, plan_id, current_period_end, credits_snapshot
+          FROM subscriptions
+          WHERE provider = ${BILLING_PROVIDER} AND provider_ref = ${providerRef}
+          LIMIT 1
+        `;
+
+  const row = rows[0];
+  if (row === undefined) {
+    return null;
+  }
+
+  return {
+    provider: row.provider,
+    status: toStatus(row.status),
+    planId: row.plan_id,
+    currentPeriodEnd: toIso(row.current_period_end),
+    creditsSnapshot: row.credits_snapshot === null ? null : toInt(row.credits_snapshot),
+  };
+}
+
+/** Кредиты, план, подписка и последние движения кредита — всё для страницы. */
+export async function getAccountBilling(
+  sql: SqlExecutor,
+  accountId: string,
+  limit: number = HISTORY_LIMIT,
+): Promise<AccountBilling> {
+  const accounts = await sql<AccountRow>`
+    SELECT credits, plan_id FROM accounts WHERE id = ${accountId} LIMIT 1
+  `;
+  const account = accounts[0] ?? { credits: 0, plan_id: null };
+
+  const subscription = await loadSubscription(sql, accountId, null);
+
+  const history = await sql<TransactionRow>`
+    SELECT id, delta, reason, created_at
+    FROM credit_transactions
+    WHERE account_id = ${accountId}
+    ORDER BY created_at DESC
+    LIMIT ${limit}
+  `;
+
+  return {
+    credits: toInt(account.credits),
+    planId: account.plan_id,
+    subscription,
+    transactions: history.map((row) => ({
+      id: row.id,
+      delta: toInt(row.delta),
+      reason: String(row.reason ?? 'adjust'),
+      createdAt: toIso(row.created_at) ?? '',
+    })),
+  };
+}
+
+// ── Тело POST /api/billing/checkout ──────────────────────────────────────────
+
+export type CheckoutBodyError = 'invalid_body' | 'plan_id';
+
+export type CheckoutBodyParse =
+  | { readonly ok: true; readonly planId: string }
+  | { readonly ok: false; readonly code: CheckoutBodyError };
+
+/** Тело `{ planId: string }`. Неверный формат — код, а не исключение. */
+export function parseCheckoutBody(body: unknown): CheckoutBodyParse {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { ok: false, code: 'invalid_body' };
+  }
+
+  const raw = (body as Record<string, unknown>).planId;
+  if (typeof raw !== 'string') {
+    return { ok: false, code: 'plan_id' };
+  }
+
+  const planId = raw.trim();
+  if (!PLAN_ID_PATTERN.test(planId)) {
+    return { ok: false, code: 'plan_id' };
+  }
+  return { ok: true, planId };
+}
+
+// ── Checkout ─────────────────────────────────────────────────────────────────
+
+/**
+ * Базовый адрес для success/cancel-редиректов оплаты.
+ *
+ * Берём хост запроса: под ngrok возврат должен вести на публичный адрес, а не
+ * на `localhost` из контейнера. Если заголовков хоста нет — `APP_URL`, а без
+ * него локальный адрес по умолчанию: checkout всё равно не откроется без
+ * `STRIPE_SECRET_KEY`, а с ключом `APP_URL` задан.
+ */
+export function billingBaseUrl(request: {
+  headers: { get(name: string): string | null };
+}): string {
+  const fromRequest = publicOrigin(request);
+  if (fromRequest !== undefined) {
+    return fromRequest;
+  }
+
+  const fromEnv = (process.env.APP_URL ?? '').trim();
+  return fromEnv === '' ? 'http://localhost:3000' : fromEnv;
+}
+
+/** Команда на создание сессии оплаты. */
+export interface CheckoutCommand {
+  readonly accountId: string;
+  readonly email: string | null;
+  readonly planId: string;
+  /** `APP_URL` — от него строятся success/cancel адреса. */
+  readonly appUrl: string;
+}
+
+export type CheckoutFailure =
+  | 'invalid_body'
+  | 'plan_not_found'
+  | 'plan_not_sellable'
+  | 'not_configured'
+  | 'provider_error';
+
+/**
+ * Код и HTTP-статус отказа.
+ *
+ * `503 billing_not_configured` — «сервер пока не умеет брать деньги» (в dev
+ * ключей нет, и это честный ответ), а не «у клиента проблема с картой»:
+ * 402 Payment Required для этого не подходит, он про способ оплаты.
+ */
+export const CHECKOUT_HTTP: Readonly<
+  Record<CheckoutFailure, { readonly status: number; readonly code: string }>
+> = {
+  invalid_body: { status: 400, code: 'invalid_body' },
+  plan_not_found: { status: 404, code: 'plan_not_found' },
+  plan_not_sellable: { status: 400, code: 'plan_not_sellable' },
+  not_configured: { status: 503, code: 'billing_not_configured' },
+  provider_error: { status: 502, code: 'billing_provider_error' },
+};
+
+export type CheckoutOutcome =
+  | { readonly kind: 'ok'; readonly url: string; readonly sessionId: string }
+  | { readonly kind: CheckoutFailure; readonly message: string };
+
+/**
+ * Создать checkout-сессию для плана аккаунта.
+ *
+ * Порядок проверок — от самого дешёвого к дорогому: сначала конфигурация,
+ * потом план в БД, только потом запрос к Stripe. Так при пустом ключе мы не
+ * идём ни в сеть, ни в лишние запросы, а клиент получает понятный 503.
+ *
+ * Бесплатный план — не отказ «не нашёл», а отдельный код: оформлять через
+ * платёжного провайдера нечего.
+ */
+export async function startCheckout(
+  sql: SqlExecutor,
+  provider: BillingProvider,
+  command: CheckoutCommand,
+): Promise<CheckoutOutcome> {
+  if (!provider.checkoutReady) {
+    return { kind: 'not_configured', message: 'STRIPE_SECRET_KEY не задан' };
+  }
+
+  const plan = await getBillingPlan(sql, command.planId);
+  if (plan === null) {
+    return { kind: 'plan_not_found', message: `План «${command.planId}» не найден` };
+  }
+
+  const cents = priceUsdToCents(plan.priceUsd);
+  if (cents === null || cents === 0) {
+    return { kind: 'plan_not_sellable', message: `План «${plan.name}» не оформляют через оплату` };
+  }
+
+  try {
+    const session = await provider.createCheckoutSession({
+      planId: plan.id,
+      planName: plan.name,
+      priceUsd: plan.priceUsd,
+      accountId: command.accountId,
+      email: command.email,
+      appUrl: command.appUrl,
+    });
+    return { kind: 'ok', url: session.url, sessionId: session.sessionId };
+  } catch (error) {
+    if (isAppError(error)) {
+      return { kind: 'provider_error', message: error.message };
+    }
+    return { kind: 'provider_error', message: 'Платёжный провайдер недоступен' };
+  }
+}
+
+/** Цена для карточки: `$49`, а не `$49.00`; мусорная цена — пустая строка. */
+export function usdLabel(priceUsd: string): string {
+  const cents = priceUsdToCents(priceUsd);
+  if (cents === null) {
+    return '';
+  }
+  const dollars = cents / 100;
+  return Number.isInteger(dollars) ? `$${String(dollars)}` : `$${dollars.toFixed(2)}`;
+}
+
+/** Бесплатный план: оформлять его через платёжного провайдера нечего. */
+export function isFreePlanPrice(priceUsd: string): boolean {
+  return priceUsdToCents(priceUsd) === 0;
+}
+
+/**
+ * Дата для карточки в локали пользователя; пустое и битое — пустая строка,
+ * чтобы UI не показывал «Invalid Date».
+ */
+export function formatDateTime(iso: string | null, locale: 'en' | 'ru'): string {
+  if (iso === null || iso === '') {
+    return '';
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return '';
+  }
+  return new Intl.DateTimeFormat(locale === 'ru' ? 'ru-RU' : 'en-US', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
+// ── Применение webhook-события ───────────────────────────────────────────────
+
+/**
+ * Журнал обработанных `event.id` на процесс.
+ *
+ * Повторная доставка того же события не должна начислять кредиты второй раз.
+ * Журнал живёт в памяти, а после перезапуска дубль ловит второй уровень —
+ * сверка `subscriptions.current_period_end` в `decideBillingAction`.
+ */
+export const billingEvents = createEventLedger();
+
+export type ApplyEventResult =
+  | { readonly kind: 'granted'; readonly delta: number; readonly balance: number }
+  | { readonly kind: 'canceled' }
+  | { readonly kind: 'duplicate' }
+  | { readonly kind: 'ignored' }
+  | { readonly kind: 'unresolved' };
+
+/**
+ * Найти аккаунт события: сначала `metadata.account_id`, которым мы сами
+ * пометили checkout, затем подписка по `provider_ref`.
+ *
+ * Иначе webhook мог бы начислить кредиты любому аккаунту, подделав metadata:
+ * начисляем только тот аккаунт, который либо существует, либо уже связан с
+ * этой подпиской в нашей базе.
+ */
+async function resolveAccountId(
+  sql: SqlExecutor,
+  event: BillingWebhookEvent,
+): Promise<string | null> {
+  const fromMetadata = event.accountId;
+  if (fromMetadata !== null && isUuid(fromMetadata)) {
+    const rows = await sql<{ id: string }>`
+      SELECT id FROM accounts WHERE id = ${fromMetadata} LIMIT 1
+    `;
+    const row = rows[0];
+    if (row !== undefined) {
+      return row.id;
+    }
+  }
+
+  if (event.providerRef !== null) {
+    const rows = await sql<{ account_id: string }>`
+      SELECT account_id FROM subscriptions
+      WHERE provider = ${BILLING_PROVIDER} AND provider_ref = ${event.providerRef}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row !== undefined) {
+      return row.account_id;
+    }
+  }
+
+  return null;
+}
+
+/** Пометить подписку отменённой; без `provider_ref` — все подписки аккаунта. */
+async function markCanceled(
+  sql: SqlExecutor,
+  accountId: string,
+  providerRef: string | null,
+): Promise<void> {
+  if (providerRef !== null) {
+    await sql`
+      UPDATE subscriptions
+      SET status = 'canceled', updated_at = NOW()
+      WHERE provider = ${BILLING_PROVIDER}
+        AND provider_ref = ${providerRef}
+        AND account_id = ${accountId}
+    `;
+    return;
+  }
+
+  await sql`
+    UPDATE subscriptions
+    SET status = 'canceled', updated_at = NOW()
+    WHERE provider = ${BILLING_PROVIDER}
+      AND account_id = ${accountId}
+      AND status <> 'canceled'
+  `;
+}
+
+/**
+ * Записать подписку: вставку по `provider_ref` и обновление тех полей, по
+ * которым провайдер что-то сообщил (`COALESCE` — иначе `null` стёр бы известные
+ * значения). `credits_snapshot` — сколько кредитов дал тариф на этом периоде:
+ * смена тарифной сетки не должна переписывать историю.
+ */
+async function upsertSubscription(
+  sql: SqlExecutor,
+  input: {
+    readonly accountId: string;
+    readonly providerRef: string;
+    readonly planId: string | null;
+    readonly status: SubscriptionStatus;
+    readonly currentPeriodEnd: string | null;
+    readonly creditsSnapshot: number;
+  },
+): Promise<void> {
+  await sql`
+    INSERT INTO subscriptions
+      (account_id, provider, provider_ref, plan_id, status, current_period_end, credits_snapshot)
+    VALUES
+      (${input.accountId}, ${BILLING_PROVIDER}, ${input.providerRef}, ${input.planId},
+       ${input.status}, ${input.currentPeriodEnd}, ${input.creditsSnapshot})
+    ON CONFLICT (provider_ref) DO UPDATE SET
+      account_id = EXCLUDED.account_id,
+      plan_id = COALESCE(EXCLUDED.plan_id, subscriptions.plan_id),
+      status = EXCLUDED.status,
+      current_period_end = COALESCE(EXCLUDED.current_period_end, subscriptions.current_period_end),
+      credits_snapshot = COALESCE(EXCLUDED.credits_snapshot, subscriptions.credits_snapshot),
+      updated_at = NOW()
+  `;
+}
+
+/**
+ * Применить событие провайдера к базе.
+ *
+ * Подписку отменяем без возврата кредитов: списанное за период уже потрачено
+ * на генерации, а возвраты — отдельная операция админки (`/api/admin/credits`).
+ *
+ * Всё в одной транзакции: либо подписка обновлена и кредиты начислены вместе
+ * со строкой журнала, либо ничего — иначе повтор webhook удвоит баланс.
+ */
+export async function applyBillingEvent(
+  sql: SqlExecutor,
+  event: BillingWebhookEvent,
+): Promise<ApplyEventResult> {
+  if (event.kind === 'ignored') {
+    return { kind: 'ignored' };
+  }
+
+  return sql.begin(async (tx) => {
+    const accountId = await resolveAccountId(tx, event);
+    if (accountId === null) {
+      return { kind: 'unresolved' } as const;
+    }
+
+    const existing = await loadSubscription(tx, accountId, event.providerRef);
+    const action = decideBillingAction(event, existing);
+
+    if (action.kind === 'skip') {
+      return { kind: 'ignored' } as const;
+    }
+    if (action.kind === 'duplicate') {
+      return { kind: 'duplicate' } as const;
+    }
+    if (action.kind === 'cancel') {
+      await markCanceled(tx, accountId, event.providerRef);
+      return { kind: 'canceled' } as const;
+    }
+
+    // grant: без provider_ref нечем связать повторную доставку — не начисляем.
+    const providerRef = event.providerRef;
+    if (providerRef === null) {
+      return { kind: 'unresolved' } as const;
+    }
+
+    const planId = event.planId ?? existing?.planId ?? null;
+    const plan = planId === null ? null : await getBillingPlan(tx, planId);
+    const delta = plan?.creditsPerPeriod ?? 0;
+
+    const locked = await tx<{ credits: unknown }>`
+      SELECT credits FROM accounts WHERE id = ${accountId} FOR UPDATE
+    `;
+    const balance = toInt(locked[0]?.credits) + delta;
+
+    await upsertSubscription(tx, {
+      accountId,
+      providerRef,
+      planId,
+      status: action.status,
+      currentPeriodEnd: action.currentPeriodEnd,
+      creditsSnapshot: delta,
+    });
+
+    if (delta !== 0) {
+      await tx`
+        UPDATE accounts
+        SET credits = credits + ${delta},
+            plan_id = COALESCE(${planId}, plan_id),
+            updated_at = NOW()
+        WHERE id = ${accountId}
+      `;
+      await tx`
+        INSERT INTO credit_transactions (account_id, delta, reason)
+        VALUES (${accountId}, ${delta}, 'grant')
+      `;
+    }
+
+    return { kind: 'granted', delta, balance } as const;
+  });
+}

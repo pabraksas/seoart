@@ -1,0 +1,77 @@
+import type { Metadata } from 'next';
+
+import { getDb } from '@seobot/db';
+import { createBillingProvider } from '@seobot/shared';
+
+import {
+  getAccountBilling,
+  listBillingPlans,
+  sqlOf,
+} from '@/lib/billing';
+import { getBillingCopy } from '@/lib/billing-copy';
+import { getLocale } from '@/lib/i18n';
+import { requireActor } from '@/lib/session';
+
+import { BillingClient, type BillingQueryStatus } from './billing-client';
+
+/** Что могло стоять в `?status=` после возврата из формы оплаты. */
+function parseQueryStatus(raw: string | string[] | undefined): BillingQueryStatus {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (value === 'success' || value === 'cancelled') {
+    return value;
+  }
+  return null;
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  const locale = await getLocale();
+  return { title: getBillingCopy(locale).heading };
+}
+
+// Баланс, подписка и тарифная сетка меняются от запроса к запросу.
+export const instant = false;
+
+/**
+ * `/app/billing` — тарифы, кнопка Subscribe, подписка и журнал кредитов.
+ *
+ * Страница знает о платежах ровно два факта: настроен ли провайдер
+ * (`checkoutReady`) и что лежит в базе. Она не считает цены и не решает,
+ * сколько дать кредитов, — только показывает прочитанное.
+ */
+export default async function BillingPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const actor = await requireActor();
+  const locale = await getLocale();
+  const copy = getBillingCopy(locale);
+  const query = await searchParams;
+
+  const sql = sqlOf(getDb());
+  const [plans, billing] = await Promise.all([
+    listBillingPlans(sql),
+    getAccountBilling(sql, actor.account.id),
+  ]);
+
+  const provider = createBillingProvider();
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-8 py-8">
+      <header className="space-y-3">
+        <h1 className="text-3xl font-semibold tracking-tight">{copy.heading}</h1>
+        <p className="max-w-2xl text-neutral-600">{copy.lead}</p>
+      </header>
+
+      <BillingClient
+        plans={plans}
+        billing={billing}
+        copy={copy}
+        checkoutReady={provider.checkoutReady}
+        webhookReady={provider.webhookReady}
+        queryStatus={parseQueryStatus(query.status)}
+        locale={locale}
+      />
+    </div>
+  );
+}
