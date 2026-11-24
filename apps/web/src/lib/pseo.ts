@@ -1,0 +1,474 @@
+/**
+ * Чистые функции pSEO: разбор шаблона, разбивка CSV/вставленного текста на
+ * строки данных, рендер страницы и валидация тела запроса.
+ *
+ * Здесь нет БД и HTTP — только строки и объекты: модуль проверяют юнит-тесты
+ * без контейнеров. SQL-часть (создание шаблона, генерация статей) живёт в
+ * роутах `/api/pseo/**` на тонкой обёртке над `db.$client`.
+ */
+
+import type { SqlExecutor } from './billing';
+
+/** Один объект данных: ключ — имя плейсхолдера, значение — текст. */
+export type PseoRow = Readonly<Record<string, string>>;
+
+/** Плейсхолдер: `{{имя}}`, имя — буквы, цифры, `_`, `-`, начинается с буквы. */
+export const PLACEHOLDER_RE = /\{\{\s*([A-Za-z][A-Za-z0-9_-]*)\s*\}\}/g;
+
+/**
+ * Список плейсхолдеров шаблона, по порядку появления, без дублей.
+ *
+ * Порядок важен: первый плейсхолдер определяет slug сгенерированной
+ * страницы (см. роут generate).
+ */
+export function parseTemplate(template: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const match of template.matchAll(PLACEHOLDER_RE)) {
+    const name = match[1] ?? '';
+    if (name === '' || !seen.has(name)) {
+      seen.add(name);
+      result.push(name);
+    }
+  }
+  return result;
+}
+
+/**
+ * Вставленный текст → массив строк данных (одна строка = одна будущая
+ * страница).
+ *
+ * Поддерживает два формата:
+ *   - CSV: первая строка — заголовки (имена плейсхолдеров), дальше строки
+ *     данных; разделитель — запятая или табуляция; кавычки `"…"`, внутри
+ *     кавычек разделитель — литерал;
+ *   - «ключ=значение»: каждая непустая строка — одна пара `key=value`,
+ *     все пары складываются в одну строку данных (удобно для пасты, где
+ *     запятые — часть текста).
+ *
+ * Пустой ввод — `null` (страниц генерировать не из чего). Неправильная
+ * структура (разное число колонок, пара без `=`) — `null`: 400, а не молчаливо
+ * обрезанные данные.
+ */
+export function parseRows(text: string): PseoRow[] | null {
+  const trimmed = text.trim();
+  if (trimmed === '') {
+    return null;
+  }
+
+  if (looksLikeKeyValue(trimmed)) {
+    const row = parseKeyValue(trimmed);
+    return row === null ? null : [row];
+  }
+  return parseCsv(trimmed);
+}
+
+function looksLikeKeyValue(text: string): boolean {
+  const firstLine = text.split('\n', 1)[0] ?? '';
+  return firstLine.includes('=') && !firstLine.includes(',') && !firstLine.includes('\t');
+}
+
+/** Каждая строка — `ключ=значение`; вместе — одна строка данных. */
+function parseKeyValue(text: string): PseoRow | null {
+  const row: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === '') {
+      continue;
+    }
+    const eq = line.indexOf('=');
+    if (eq <= 0) {
+      return null;
+    }
+    const key = line.slice(0, eq).trim();
+    if (key === '') {
+      return null;
+    }
+    row[key] = line.slice(eq + 1).trim();
+  }
+  return row;
+}
+
+/** CSV: заголовки первой строкой, каждая следующая строка — одна запись. */
+function parseCsv(text: string): PseoRow[] | null {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
+  if (lines.length < 2) {
+    return null;
+  }
+
+  const delimiter = (lines[0] ?? '').includes('\t') ? '\t' : ',';
+  const headers = splitCsvLine(lines[0] ?? '', delimiter);
+  if (headers.some((h) => h.trim() === '')) {
+    return null;
+  }
+
+  const rows: PseoRow[] = [];
+  for (const line of lines.slice(1)) {
+    const row = toRow(splitCsvLine(line, delimiter), headers);
+    if (row === null) {
+      return null;
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function toRow(values: string[], headers: string[]): PseoRow | null {
+  if (values.length !== headers.length) {
+    return null;
+  }
+  const row: Record<string, string> = {};
+  headers.forEach((header, i) => {
+    row[header.trim()] = (values[i] ?? '').trim();
+  });
+  return row;
+}
+
+/** Разбить строку CSV/TSV: кавычки `"…"`, внутри них разделитель — литерал. */
+function splitCsvLine(line: string, delimiter: string): string[] {
+  const cells: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          current += '"';
+          i += 1;
+          continue;
+        }
+        inQuotes = false;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === delimiter) {
+      cells.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current);
+  return cells;
+}
+
+/** Экранирование HTML: значения строк не должны стать разметкой. */
+export function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+/**
+ * Рендер страницы: каждое `{{name}}` заменяется экранированным значением
+ * строки. Плейсхолдер без значения в строке — пустая строка.
+ */
+export function renderPage(template: string, row: PseoRow): string {
+  return template.replace(PLACEHOLDER_RE, (_raw, name: string) => {
+    const value = row[name];
+    return value === undefined ? '' : escapeHtml(value);
+  });
+}
+
+/** Заголовок страницы — значение первого плейсхолдера, обрезанное до 200. */
+export function pageTitle(template: string, row: PseoRow): string {
+  const placeholders = parseTemplate(template);
+  if (placeholders.length === 0) {
+    return '';
+  }
+  const first = placeholders[0];
+  if (first === undefined) {
+    return '';
+  }
+  const value = row[first] ?? '';
+  return value.trim().slice(0, 200);
+}
+
+/**
+ * Slug из первого плейсхолдера: строчные латиница/кириллица/цифры,
+ * всё остальное — дефис, подряд идущие дефисы — один. Пустое — `''`.
+ */
+export function slugFromRow(template: string, row: PseoRow): string {
+  const placeholders = parseTemplate(template);
+  if (placeholders.length === 0) {
+    return '';
+  }
+  const first = placeholders[0];
+  if (first === undefined) {
+    return '';
+  }
+  const value = (row[first] ?? '').trim().toLowerCase();
+  const slug = value
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug;
+}
+
+/** Лимиты генерации: опечатка не должна породить тысячи страниц. */
+export const SEO_LIMITS = {
+  nameMax: 200,
+  templateMax: 200_000,
+  rowsMax: 500,
+  rowValueMax: 200_000,
+  titleMax: 200,
+} as const;
+
+export type PseoValidation =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: 'name' | 'template' | 'rows' };
+
+/**
+ * Проверка тела создания/обновления шаблона.
+ *
+ * `name` — непустое ≤ 200; `template` — непустое ≤ 200k; `rows` — массив
+ * объектов строк, ≤ 500, значения — строки. Числа/объекты в строках — ошибка.
+ */
+export function validateTemplateBody(body: {
+  name?: unknown;
+  template?: unknown;
+  rows?: unknown;
+}): PseoValidation {
+  if (typeof body.name !== 'string' || body.name.trim() === '' || body.name.length > SEO_LIMITS.nameMax) {
+    return { ok: false, code: 'name' };
+  }
+  if (
+    typeof body.template !== 'string' ||
+    body.template.trim() === '' ||
+    body.template.length > SEO_LIMITS.templateMax
+  ) {
+    return { ok: false, code: 'template' };
+  }
+  if (
+    !Array.isArray(body.rows) ||
+    body.rows.length > SEO_LIMITS.rowsMax ||
+    !body.rows.every(isPseoRow)
+  ) {
+    return { ok: false, code: 'rows' };
+  }
+  return { ok: true };
+}
+
+function isPseoRow(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return Object.entries(value as Record<string, unknown>).every(
+    ([k, v]) => typeof k === 'string' && typeof v === 'string' && v.length <= SEO_LIMITS.rowValueMax,
+  );
+}
+
+// ── Доступ к базе ────────────────────────────────────────────────────────────
+//
+// Тот же приём, что в billing.ts: узкий SqlExecutor, наружу — только запросы
+// и параметры, тесты подменяют его заглушкой.
+
+export interface PseoTemplateView {
+  readonly id: string;
+  readonly projectId: string;
+  readonly name: string;
+  readonly template: string;
+  readonly rows: PseoRow[];
+  readonly status: string;
+  readonly createdAt: string;
+}
+
+interface TemplateRow {
+  readonly id: string;
+  readonly project_id: string;
+  readonly name: string;
+  readonly template: string;
+  readonly rows: unknown;
+  readonly status: string;
+  readonly created_at: unknown;
+}
+
+function toView(row: TemplateRow): PseoTemplateView {
+  const rows = Array.isArray(row.rows)
+    ? row.rows.filter(isPseoRow).map((r) => r as PseoRow)
+    : [];
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    name: row.name,
+    template: row.template,
+    rows,
+    status: row.status,
+    createdAt:
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at ?? ''),
+  };
+}
+
+/** Список шаблонов аккаунта (только свои), новые первыми. */
+export async function listTemplates(sql: SqlExecutor, accountId: string): Promise<PseoTemplateView[]> {
+  const rows = await sql<TemplateRow>`
+    SELECT id, project_id, name, template, rows, status, created_at
+    FROM pseo_templates
+    WHERE account_id = ${accountId}
+    ORDER BY created_at DESC
+  `;
+  return rows.map(toView);
+}
+
+/** Проект принадлежит аккаунту? Для POST: чужой проект — 400. */
+export async function projectOwned(
+  sql: SqlExecutor,
+  accountId: string,
+  projectId: string,
+): Promise<boolean> {
+  const rows = await sql<{ id: string }>`
+    SELECT id FROM projects WHERE id = ${projectId} AND account_id = ${accountId} LIMIT 1
+  `;
+  return rows.length > 0;
+}
+
+/** Шаблон по id, только если принадлежит аккаунту; иначе null. */
+export async function getTemplate(
+  sql: SqlExecutor,
+  accountId: string,
+  templateId: string,
+): Promise<PseoTemplateView | null> {
+  const rows = await sql<TemplateRow>`
+    SELECT id, project_id, name, template, rows, status, created_at
+    FROM pseo_templates
+    WHERE id = ${templateId} AND account_id = ${accountId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  return row === undefined ? null : toView(row);
+}
+
+/** Создать шаблон. `projectId` обязан быть чужеродным ключом аккаунта — роут проверяет. */
+export async function addTemplate(
+  sql: SqlExecutor,
+  input: {
+    readonly accountId: string;
+    readonly projectId: string;
+    readonly name: string;
+    readonly template: string;
+    readonly rows: PseoRow[];
+  },
+): Promise<string> {
+  const rows = await sql<{ id: string }>`
+    INSERT INTO pseo_templates (account_id, project_id, name, template, rows)
+    VALUES (${input.accountId}, ${input.projectId}, ${input.name}, ${input.template}, ${JSON.stringify(input.rows)}::jsonb)
+    RETURNING id
+  `;
+  const created = rows[0];
+  if (created === undefined) {
+    throw new Error('template_create_failed');
+  }
+  return created.id;
+}
+
+/** Удалить шаблон. Возвращает, удалили ли. */
+export async function deleteTemplate(
+  sql: SqlExecutor,
+  accountId: string,
+  templateId: string,
+): Promise<boolean> {
+  const rows = await sql<{ id: string }>`
+    DELETE FROM pseo_templates
+    WHERE id = ${templateId} AND account_id = ${accountId}
+    RETURNING id
+  `;
+  return rows.length > 0;
+}
+
+/**
+ * Сгенерировать страницы: каждая строка данных → статья (is_manual, ready)
+ * с версией 1, отрендеренной по шаблону. Slug — из первого плейсхолдера;
+ * дубликат в проекте — `-2`, `-3`, … до свободной. Возвращает число страниц.
+ *
+ * Всё в одной транзакции: либо все страницы со версиями, либо ничего.
+ */
+export async function generatePages(
+  sql: SqlExecutor,
+  input: {
+    readonly accountId: string;
+    readonly templateId: string;
+  },
+): Promise<number> {
+  return sql.begin(async (tx) => {
+    const templates = await tx<{ id: string; project_id: string; template: string; rows: unknown }>`
+      SELECT id, project_id, template, rows FROM pseo_templates
+      WHERE id = ${input.templateId} AND account_id = ${input.accountId}
+      FOR UPDATE
+    `;
+    const t = templates[0];
+    if (t === undefined) {
+      throw new Error('template_not_found');
+    }
+    const rows = (Array.isArray(t.rows) ? t.rows.filter(isPseoRow) : []) as PseoRow[];
+    if (rows.length === 0) {
+      return 0;
+    }
+
+    let created = 0;
+    for (const row of rows) {
+      const baseSlug = slugFromRow(t.template, row);
+      if (baseSlug === '') {
+        continue;
+      }
+      const slug = await uniqueSlug(tx, t.project_id, baseSlug);
+      const title = pageTitle(t.template, row) || baseSlug;
+      const markdown = renderPage(t.template, row);
+
+      const articles = await tx<{ id: string }>`
+        INSERT INTO articles (project_id, slug, title, status, is_manual, published_at)
+        VALUES (${t.project_id}, ${slug}, ${title}, 'ready', true, NOW())
+        RETURNING id
+      `;
+      const articleRow = articles[0];
+      if (articleRow === undefined) {
+        throw new Error('article_create_failed');
+      }
+      const articleId = articleRow.id;
+
+      await tx`
+        INSERT INTO article_versions (article_id, version, markdown, html)
+        VALUES (${articleId}, 1, ${markdown}, ${markdown})
+      `;
+      await tx`
+        UPDATE articles SET current_version_id = (
+          SELECT id FROM article_versions WHERE article_id = ${articleId} AND version = 1
+        ) WHERE id = ${articleId}
+      `;
+      created += 1;
+    }
+    return created;
+  });
+}
+
+/** Уникальный slug в проекте: base, base-2, base-3, … до свободной. */
+async function uniqueSlug(
+  sql: SqlExecutor,
+  projectId: string,
+  base: string,
+): Promise<string> {
+  let candidate = base;
+  let suffix = 2;
+  while (true) {
+    const existing = await sql<{ id: string }>`
+      SELECT id FROM articles WHERE project_id = ${projectId} AND slug = ${candidate} LIMIT 1
+    `;
+    if (existing.length === 0) {
+      return candidate;
+    }
+    candidate = `${base}-${suffix}`;
+    suffix += 1;
+    if (suffix > 10_000) {
+      throw new Error('slug_exhausted');
+    }
+  }
+}
