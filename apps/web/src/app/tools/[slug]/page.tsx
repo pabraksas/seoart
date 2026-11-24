@@ -1,9 +1,16 @@
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 
+import { CustomToolClient } from '@/components/tools/CustomToolClient';
 import { ToolClient } from '@/components/tools/ToolClient';
+import { customTools, eq, getDb } from '@seobot/db';
 import { TOOL_SLUGS, toolsCopy, localeFromParam, type ToolSlug } from '@/lib/tools-copy';
+import { getToolStudioCopy } from '@/lib/tool-copy';
+import { type ToolConfig } from '@/lib/tool-builder';
 import { type SearchParams } from '@/lib/search-params';
+
+// Страница читает БД и cookie-локаль — заготавливать её на сборке нельзя.
+export const instant = false;
 
 export default async function ToolPage({
   params,
@@ -17,7 +24,41 @@ export default async function ToolPage({
   const copy = toolsCopy[locale];
 
   if (!TOOL_SLUGS.includes(slug as ToolSlug)) {
-    notFound();
+    // Публичный кастомный инструмент по slug (is_public).
+    const rows = await getDb()
+      .select()
+      .from(customTools)
+      .where(eq(customTools.slug, slug))
+      .limit(1);
+    const row = rows[0];
+    if (row === undefined || row.isPublic === false) {
+      notFound();
+    }
+    const studioCopy = getToolStudioCopy(locale);
+    const config = row.config as ToolConfig;
+    return (
+      <div className="space-y-8">
+        <header className="space-y-3">
+          <p className="text-sm text-neutral-500">
+            <Link href="/tools" className="underline hover:text-neutral-900">
+              {copy.heading}
+            </Link>
+          </p>
+          <h1 className="text-3xl font-semibold tracking-tight">{row.title}</h1>
+          <p className="max-w-2xl text-neutral-600">{row.description}</p>
+          <p className="text-xs text-neutral-400">{studioCopy.publicToolLead}</p>
+        </header>
+        <section className="max-w-2xl">
+          <CustomToolClient
+            title={row.title}
+            description={row.description}
+            config={config}
+            runLabel={studioCopy.runLabel}
+            resultLabel={studioCopy.resultLabel}
+          />
+        </section>
+      </div>
+    );
   }
 
   const tool = copy.tools[slug as ToolSlug];

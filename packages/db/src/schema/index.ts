@@ -9,4 +9,5 @@ export * from './headlines';
 export * from './pipeline';
 export * from './keys';
 export * from './credentials';
+export * from './custom-tools';
 export * from './pseo';
