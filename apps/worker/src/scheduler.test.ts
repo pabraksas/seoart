@@ -26,6 +26,7 @@ import type {
   IdeaInsert,
   IdeationRepository,
   KeywordInsert,
+  PlannedHeadline,
   PlannedIdea,
   ScheduleArticleInput,
   ScheduleResult,
@@ -68,10 +69,21 @@ function plannedIdea(overrides: Partial<PlannedIdea> = {}): PlannedIdea {
   };
 }
 
+function plannedHeadline(overrides: Partial<PlannedHeadline> = {}): PlannedHeadline {
+  return {
+    id: 'headline-1',
+    title: 'Секретный рецепт латте от бариста',
+    angle: 'интервью с шефом',
+    ...overrides,
+  };
+}
+
 interface FakeRepoOptions {
   readonly projects?: DueProject[];
   /** `null` — идей нет; по умолчанию одна planned-идея. */
   readonly idea?: PlannedIdea | null;
+  /** `null` — headlines нет; по умолчанию headlines нет вообще. */
+  readonly headline?: PlannedHeadline | null;
   readonly scheduleResult?: ScheduleResult;
   readonly scheduleError?: Error;
   readonly takenSlugs?: string[];
@@ -82,6 +94,7 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
   const projects = options.projects ?? [dueProject()];
 
   const dueProjects = vi.fn(async () => projects);
+  const nextPlannedHeadline = vi.fn(async () => options.headline ?? null);
   const nextPlannedIdea = vi.fn(async () =>
     options.idea === undefined ? plannedIdea() : options.idea,
   );
@@ -91,8 +104,9 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
     if (options.scheduleError !== undefined) {
       throw options.scheduleError;
     }
+    const origin = input.headlineId ?? input.ideaId ?? 'empty';
     const result: ScheduleResult =
-      options.scheduleResult ?? { ok: true, articleId: `article-of-${input.ideaId}` };
+      options.scheduleResult ?? { ok: true, articleId: `article-of-${origin}` };
     if (!result.ok) {
       // Как настоящая транзакция: отказ (нет кредита, слот перехвачен) — и
       // постановка задачи не происходит вовсе.
@@ -104,13 +118,21 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
 
   const repo = {
     dueProjects,
+    nextPlannedHeadline,
     nextPlannedIdea,
     takenSlugs,
     shiftNextRun,
     scheduleArticle,
   } as unknown as SchedulerRepository;
 
-  return { repo, dueProjects, nextPlannedIdea, shiftNextRun, scheduleArticle };
+  return {
+    repo,
+    dueProjects,
+    nextPlannedHeadline,
+    nextPlannedIdea,
+    shiftNextRun,
+    scheduleArticle,
+  };
 }
 
 /** Очередь-заглушка: помнит, что в неё клали, и «помнит» состояние задачи. */
@@ -313,7 +335,7 @@ describe('тикер: штатные пропуски', () => {
     expect(scheduleArticle).not.toHaveBeenCalled();
     expect(add).not.toHaveBeenCalled();
     expect(shiftNextRun).toHaveBeenCalledTimes(1);
-    expect(logs.join('\n')).toContain('нет ни одной идеи planned');
+    expect(logs.join('\n')).toContain('нет ни одного planned-headline');
   });
 
   it('не хватило кредита — статьи нет, слот сдвинут на час, в логе причина', async () => {
@@ -416,7 +438,7 @@ describe('тикер: онбординг идей', () => {
     expect(ideation.markProjectError).not.toHaveBeenCalled();
     expect(add).not.toHaveBeenCalled();
     expect(shiftNextRun).toHaveBeenCalledTimes(1);
-    expect(logs.join('\n')).toContain('нет ни одной идеи planned');
+    expect(logs.join('\n')).toContain('нет ни одного planned-headline');
   });
 
   it('сбой онбординга одного проекта не мешает второму', async () => {
@@ -430,6 +452,7 @@ describe('тикер: онбординг идей', () => {
     });
     const repo = {
       dueProjects: vi.fn(async () => projects),
+      nextPlannedHeadline: vi.fn(async () => null),
       nextPlannedIdea: vi.fn(async () => null),
       takenSlugs: vi.fn(async () => []),
       shiftNextRun: vi.fn(async () => undefined),
@@ -477,6 +500,7 @@ describe('тикер: устойчивость', () => {
     });
     const repo = {
       dueProjects: vi.fn(async () => projects),
+      nextPlannedHeadline: vi.fn(async () => null),
       nextPlannedIdea: vi.fn(async () => plannedIdea()),
       takenSlugs: vi.fn(async () => []),
       shiftNextRun: vi.fn(async () => undefined),
@@ -545,5 +569,161 @@ describe('расчёт следующего слота в планировщик
     expect(projectNextRunAt(dueProject({ nextRunAt: future }), NOW).getTime()).toBeGreaterThan(
       future.getTime(),
     );
+  });
+});
+
+describe('planned-headline как тема тика', () => {
+  it('headline приоритетнее очереди идей: статья создаётся под заголовок клиента', async () => {
+    const headline = plannedHeadline();
+    const idea = plannedIdea();
+    const { repo, nextPlannedIdea, scheduleArticle } = createFakeRepo({ headline, idea });
+    const { queue } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+
+    // Очередь идей не трогали: headline приоритетнее.
+    expect(nextPlannedIdea).not.toHaveBeenCalled();
+    const input = firstCall<ScheduleArticleInput>(scheduleArticle);
+    expect(input).toMatchObject({
+      ideaId: null,
+      headlineId: headline.id,
+      customHeadline: headline.title,
+      title: headline.title,
+      slug: 'sekretnyy-retsept-latte-ot-barista',
+    });
+    expect(logs.join('\n')).toContain('planned-headline');
+  });
+
+  it('headline без angle: статья создаётся всё равно', async () => {
+    const { repo, scheduleArticle } = createFakeRepo({
+      headline: plannedHeadline({ angle: null }),
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+    expect(firstCall<ScheduleArticleInput>(scheduleArticle)).toMatchObject({
+      ideaId: null,
+      headlineId: 'headline-1',
+    });
+  });
+
+  it('headlines нет — тик идёт по обычной очереди идей', async () => {
+    const idea = plannedIdea();
+    const { repo, nextPlannedHeadline, scheduleArticle } = createFakeRepo({
+      headline: null,
+      idea,
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+
+    expect(nextPlannedHeadline).toHaveBeenCalledTimes(1);
+    const input = firstCall<ScheduleArticleInput>(scheduleArticle);
+    expect(input).toMatchObject({
+      ideaId: idea.id,
+      title: idea.title,
+    });
+    // Ветка headline не должна сработать.
+    expect(input).not.toHaveProperty('headlineId');
+    expect(input).not.toHaveProperty('customHeadline');
+  });
+
+  it('headlines нет и идей нет — штатный пропуск no_ideas', async () => {
+    const { repo, scheduleArticle, shiftNextRun } = createFakeRepo({
+      headline: null,
+      idea: null,
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('no_ideas');
+    expect(scheduleArticle).not.toHaveBeenCalled();
+    expect(shiftNextRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('кредиты кончились: headline не создаёт статьи и проект откладывается на час', async () => {
+    const { repo, scheduleArticle, shiftNextRun } = createFakeRepo({
+      headline: plannedHeadline(),
+      scheduleResult: { ok: false, reason: 'insufficient_credits' },
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('no_credits');
+
+    expect(scheduleArticle).toHaveBeenCalledTimes(1);
+    expect(add).not.toHaveBeenCalled();
+    expect(shiftNextRun).toHaveBeenCalledTimes(1);
+    const retryAt = shiftNextRun.mock.calls[0]?.[1];
+    expect(retryAt instanceof Date).toBe(true);
+    expect((retryAt as Date).toISOString()).toBe(
+      new Date(NOW.getTime() + NO_CREDITS_RETRY_MS).toISOString(),
+    );
+  });
+
+  it('статья по headline уже есть (duplicate): статья вторая не создаётся, задача не ставится', async () => {
+    const { repo, scheduleArticle, shiftNextRun } = createFakeRepo({
+      headline: plannedHeadline(),
+      scheduleResult: { ok: false, reason: 'duplicate' },
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('duplicate');
+
+    expect(scheduleArticle).toHaveBeenCalledTimes(1);
+    expect(add).not.toHaveBeenCalled();
+    // Слот не сдвигается: повторный тик в том же слоте тоже получит duplicate.
+    expect(shiftNextRun).not.toHaveBeenCalled();
+  });
+
+  it('идемпотентность тика: второй тик по тому же headline не создаёт вторую статью', async () => {
+    // Первый тик — headline ещё `planned`: статья создана.
+    const first = createFakeRepo({ headline: plannedHeadline() });
+    const firstQueue = createFakeQueue();
+    await expect(
+      tickProject(dueProject(), createPorts(first.repo, firstQueue.queue).ports),
+    ).resolves.toBe('scheduled');
+
+    // Второй тик — headline уже `used`/`article_id` задан: `nextPlannedHeadline`
+    // его не отдаст, статья создаётся по идее очереди, а не второй headline-статьёй.
+    const second = createFakeRepo({ headline: null, idea: plannedIdea() });
+    const secondQueue = createFakeQueue();
+    await expect(
+      tickProject(dueProject(), createPorts(second.repo, secondQueue.queue).ports),
+    ).resolves.toBe('scheduled');
+
+    expect(first.scheduleArticle).toHaveBeenCalledTimes(1);
+    expect(second.scheduleArticle).toHaveBeenCalledTimes(1);
+    const secondInput = firstCall<ScheduleArticleInput>(second.scheduleArticle);
+    expect(secondInput).toMatchObject({ ideaId: 'idea-1' });
+    expect(secondInput).not.toHaveProperty('headlineId');
+  });
+
+  it('ошибка постановки в очередь: транзакция откатывается, статья не остаётся', async () => {
+    const { repo } = createFakeRepo({ headline: plannedHeadline() });
+    const { queue, add } = createFakeQueue();
+    add.mockRejectedValueOnce(new Error('redis down'));
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).rejects.toThrow('redis down');
+    expect(logs.join('\n')).not.toContain('поставлена задача');
+  });
+
+  it('ошибка одного проекта не останавливает остальной тик: второй проект получает задачу', async () => {
+    const failing = createFakeRepo({ headline: plannedHeadline(), scheduleError: new Error('boom') });
+    const passing = createFakeRepo({ headline: plannedHeadline({ id: 'headline-2' }) });
+    const failingQueue = createFakeQueue();
+    const passingQueue = createFakeQueue();
+    // Два проекта, два набора портов; имитируем `runScheduledGeneration` вручную.
+    const portsA = createPorts(failing.repo, failingQueue.queue).ports;
+    const portsB = createPorts(passing.repo, passingQueue.queue).ports;
+
+    await expect(tickProject(dueProject(), portsA)).rejects.toThrow('boom');
+    await expect(tickProject(dueProject(), portsB)).resolves.toBe('scheduled');
+    expect(passing.scheduleArticle).toHaveBeenCalledTimes(1);
   });
 });

@@ -66,6 +66,13 @@ export interface PlannedIdea {
   readonly notBefore: Date | null;
 }
 
+/** Headline, взятый планировщиком в работу: статья создаётся под его заголовок. */
+export interface PlannedHeadline {
+  readonly id: string;
+  readonly title: string;
+  readonly angle: string | null;
+}
+
 /** Строка журнала обращений к модели (`llm_calls`). */
 export interface LlmCallInsert {
   readonly accountId: string;
@@ -101,9 +108,14 @@ export type ScheduleResult =
 export interface ScheduleArticleInput {
   readonly projectId: string;
   readonly accountId: string;
-  readonly ideaId: string;
+  /** Пусто (`null`) для статьи, созданной из planned-headline: `articles.idea_id` останется NULL. */
+  readonly ideaId: string | null;
   readonly slug: string;
   readonly title: string;
+  /** Заголовок, назначенный клиентом: статья создаётся с `custom_headline = title`. */
+  readonly customHeadline?: string;
+  /** Id строки `headlines`: помечается `used` и получает `article_id` (идемпотентность). */
+  readonly headlineId?: string;
   /** Новый `projects.next_run_at` — следующий слот после наступившего. */
   readonly nextRunAt: Date;
   /** Момент тика: по нему сверяется актуальность слота. */
@@ -164,6 +176,12 @@ export interface GenerationRepository {
 /** Всё, что нужно планировщику за один тик. */
 export interface SchedulerRepository {
   dueProjects(at: Date, limit: number): Promise<DueProject[]>;
+  /**
+   * Headline проекта, назначенный статьёй к моменту тика: `planned`,
+   * статья ещё не привязана, `scheduled_for` пуст или уже наступил.
+   * Ближайший по дате, без даты — по времени создания.
+   */
+  nextPlannedHeadline(projectId: string, at: Date): Promise<PlannedHeadline | null>;
   nextPlannedIdea(projectId: string, at: Date): Promise<PlannedIdea | null>;
   /** Занятые slug'и проекта: точное совпадение и `base-2`, `base-3`, … */
   takenSlugs(projectId: string, base: string): Promise<string[]>;
@@ -537,6 +555,38 @@ export function createRepository(db: Db): Repository {
     }));
   }
 
+  /**
+   * Ближайший headline проекта, которому наступило время стать статьёй.
+   *
+   * Headline приоритетнее идей (см. `scheduler.ts`): клиент назначил
+   * заголовок сам, и статья создаётся именно с ним. `scheduled_for` в будущем
+   * ещё не наступил — такой headline тик пропускает до своей даты.
+   */
+  async function nextPlannedHeadline(
+    projectId: string,
+    at: Date,
+  ): Promise<PlannedHeadline | null> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT id, title, angle
+      FROM headlines
+      WHERE project_id = ${projectId}
+        AND status = 'planned'
+        AND article_id IS NULL
+        AND (scheduled_for IS NULL OR scheduled_for <= ${toIso(at)})
+      ORDER BY scheduled_for ASC NULLS LAST, created_at ASC
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    return {
+      id: String(row['id']),
+      title: String(row['title']),
+      angle: toText(row['angle']),
+    };
+  }
+
   async function nextPlannedIdea(projectId: string, at: Date): Promise<PlannedIdea | null> {
     const rows: Array<Record<string, unknown>> = await sql`
       SELECT
@@ -608,14 +658,32 @@ export function createRepository(db: Db): Repository {
         return { ok: false, reason: 'stale_slot' };
       }
 
-      const ideas: Array<Record<string, unknown>> = await tx`
-        SELECT id
-        FROM ideas
-        WHERE id = ${input.ideaId} AND project_id = ${input.projectId} AND status = 'planned'
-        FOR UPDATE
-      `;
-      if (ideas.length === 0) {
-        return { ok: false, reason: 'duplicate' };
+      if (input.headlineId !== undefined) {
+        // Headline-путь: строка блокируется и проверяется так же, как идея,
+        // и повторный тик по тому же headline получит `duplicate` — вторая
+        // статья и второе списание кредита невозможны.
+        const headlines: Array<Record<string, unknown>> = await tx`
+          SELECT id
+          FROM headlines
+          WHERE id = ${input.headlineId}
+            AND project_id = ${input.projectId}
+            AND status = 'planned'
+            AND article_id IS NULL
+          FOR UPDATE
+        `;
+        if (headlines.length === 0) {
+          return { ok: false, reason: 'duplicate' };
+        }
+      } else {
+        const ideas: Array<Record<string, unknown>> = await tx`
+          SELECT id
+          FROM ideas
+          WHERE id = ${input.ideaId} AND project_id = ${input.projectId} AND status = 'planned'
+          FOR UPDATE
+        `;
+        if (ideas.length === 0) {
+          return { ok: false, reason: 'duplicate' };
+        }
       }
 
       const accounts: Array<Record<string, unknown>> = await tx`
@@ -630,8 +698,10 @@ export function createRepository(db: Db): Repository {
       }
 
       const inserted: Array<Record<string, unknown>> = await tx`
-        INSERT INTO articles (project_id, idea_id, slug, title, status)
-        VALUES (${input.projectId}, ${input.ideaId}, ${input.slug}, ${input.title}, 'generating')
+        INSERT INTO articles (project_id, idea_id, slug, title, status, custom_headline)
+        VALUES
+          (${input.projectId}, ${input.ideaId}, ${input.slug}, ${input.title}, 'generating',
+           ${input.customHeadline ?? null})
         ON CONFLICT DO NOTHING
         RETURNING id
       `;
@@ -650,11 +720,20 @@ export function createRepository(db: Db): Repository {
         SET credits = credits - 1, updated_at = NOW()
         WHERE id = ${input.accountId}
       `;
-      await tx`
-        UPDATE ideas
-        SET status = 'used', updated_at = NOW()
-        WHERE id = ${input.ideaId}
-      `;
+      if (input.headlineId !== undefined) {
+        // Headline потреблён: `used` + back-link на статью.
+        await tx`
+          UPDATE headlines
+          SET status = 'used', article_id = ${id}, updated_at = NOW()
+          WHERE id = ${input.headlineId}
+        `;
+      } else {
+        await tx`
+          UPDATE ideas
+          SET status = 'used', updated_at = NOW()
+          WHERE id = ${input.ideaId}
+        `;
+      }
       await tx`
         UPDATE projects
         SET next_run_at = ${toIso(input.nextRunAt)}, updated_at = NOW()
@@ -835,6 +914,7 @@ export function createRepository(db: Db): Repository {
     markFailed,
     refundCredit,
     dueProjects,
+    nextPlannedHeadline,
     nextPlannedIdea,
     takenSlugs,
     shiftNextRun,

@@ -40,7 +40,12 @@ import { plannedFromSeed, runIdeationForProject, type IdeationJobPorts } from '.
 import { nextRunAt } from './schedule';
 import { slugifyTitle, uniqueSlug } from './slug';
 import { createRuntime } from './ports';
-import type { DueProject, PlannedIdea, SchedulerRepository } from './repository';
+import type {
+  DueProject,
+  PlannedHeadline,
+  PlannedIdea,
+  SchedulerRepository,
+} from './repository';
 
 /** Интервал тика по умолчанию: 15 минут. */
 export const DEFAULT_SCHEDULER_TICK_MS = 900_000;
@@ -140,21 +145,42 @@ export function projectNextRunAt(project: DueProject, at: Date): Date {
   });
 }
 
+/** Что тик создаёт как статью: headline клиента (приоритет) или идею. */
+type TickTopic =
+  | ({ readonly kind: 'headline' } & PlannedHeadline)
+  | ({ readonly kind: 'idea' } & PlannedIdea);
+
 /**
- * Идея для тика: сначала своя очередь проекта, если она пуста — онбординг.
+ * Тема тика: сначала planned-headline проекта (заголовок, назначенный
+ * клиентом), затем очередь идей, и если она пуста — онбординг.
+ *
+ * Headline приоритетен, даже если идей в очереди уже много: это именно тот
+ * заголовок, который клиент попросил опубликовать, и статья создаётся с ним
+ * как `custom_headline`. Headline со `scheduled_for` в будущем тик не берёт —
+ * его время ещё не наступило (проверка живёт в `repo.nextPlannedHeadline`).
  *
  * Онбординг вправе ничего не дать (генерация не удалось или проект уже наполнен
  * другим тиком): тогда `null`, и `tickProject` оформляет штатный пропуск.
  * Логи онбординга идут в те же потоки, что и логи тика.
  */
-async function pickIdeaForTick(
+async function pickTopicForTick(
   project: DueProject,
   ports: SchedulerPorts,
   at: Date,
-): Promise<PlannedIdea | null> {
+): Promise<TickTopic | null> {
+  const headline = await ports.repo.nextPlannedHeadline(project.id, at);
+  if (headline !== null) {
+    const log = ports.log ?? ((message: string): void => console.log(message));
+    log(
+      `scheduler: «${project.name}» — беру planned-headline «${headline.title}» ` +
+        'вместо идеи очереди',
+    );
+    return { kind: 'headline', ...headline };
+  }
+
   const idea = await ports.repo.nextPlannedIdea(project.id, at);
   if (idea !== null) {
-    return idea;
+    return { kind: 'idea', ...idea };
   }
 
   const ideation = ports.ideation;
@@ -177,7 +203,7 @@ async function pickIdeaForTick(
     `scheduler: «${project.name}» — онбординг дал первую идею «${seeded.title}», ` +
       'беру её в работу тем же тиком',
   );
-  return plannedFromSeed(seeded);
+  return { kind: 'idea', ...plannedFromSeed(seeded) };
 }
 
 /**
@@ -193,28 +219,33 @@ export async function tickProject(
   const at = ports.now?.() ?? new Date();
   const log = ports.log ?? ((message: string): void => console.log(message));
 
-  const idea = await pickIdeaForTick(project, ports, at);
-  if (idea === null) {
+  const topic = await pickTopicForTick(project, ports, at);
+  if (topic === null) {
     const next = projectNextRunAt(project, at);
     await ports.repo.shiftNextRun(project.id, next);
     log(
-      `scheduler: проект «${project.name}» — нет ни одной идеи planned к ${at.toISOString()}, ` +
+      `scheduler: проект «${project.name}» — нет ни одного planned-headline ` +
+        `и ни одной идеи planned к ${at.toISOString()}, ` +
         `следующий слот ${next.toISOString()}`,
     );
     return 'no_ideas';
   }
 
-  const base = slugifyTitle(idea.title);
+  const base = slugifyTitle(topic.title);
   const taken = await ports.repo.takenSlugs(project.id, base);
   const slug = uniqueSlug(base, taken);
   const next = projectNextRunAt(project, at);
+  const isHeadline = topic.kind === 'headline';
+  const ideaId = topic.kind === 'idea' ? topic.id : null;
+  const headlineId = topic.kind === 'headline' ? topic.id : undefined;
 
   const result = await ports.repo.scheduleArticle({
     projectId: project.id,
     accountId: project.accountId,
-    ideaId: idea.id,
+    ideaId,
     slug,
-    title: idea.title,
+    title: topic.title,
+    ...(isHeadline ? { customHeadline: topic.title, headlineId } : {}),
     nextRunAt: next,
     at,
     afterInsert: async (articleId: string): Promise<void> => {
@@ -223,9 +254,10 @@ export async function tickProject(
         projectId: project.id,
       });
       const label = enqueued.outcome === 'queued' ? 'поставлена задача' : 'задача уже в очереди';
+      const origin = isHeadline ? 'headline' : 'идея';
       log(
         `scheduler: «${project.name}» → ${label} ${enqueued.jobId} (статья ${articleId}, slug «${slug}», ` +
-          `идея «${idea.title}»); следующий слот ${next.toISOString()}`,
+          `${origin} «${topic.title}»); следующий слот ${next.toISOString()}`,
       );
     },
   });
