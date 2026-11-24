@@ -8,3 +8,4 @@ export * from './linkhub';
 export * from './headlines';
 export * from './pipeline';
 export * from './keys';
+export * from './credentials';
