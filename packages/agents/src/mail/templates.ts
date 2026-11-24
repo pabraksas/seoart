@@ -77,6 +77,92 @@ export function verificationEmail({ link }: EmailLinkInput): EmailMessage {
   return { subject, text, html };
 }
 
+/**
+ * Письмо об одобрении статьи.
+ */
+export function articleApprovedEmail(input: {
+  readonly articleSlug: string;
+  readonly articleTitle: string;
+  readonly link: string;
+}): EmailMessage {
+  const { articleSlug, articleTitle, link } = input;
+  const subject = `Article approved: ${articleTitle}`;
+  const text = [
+    'Your article has been approved',
+    '',
+    `Title: ${articleTitle}`,
+    `Slug:  ${articleSlug}`,
+    '',
+    'The article is now published and visible through the public API.',
+    '',
+    link,
+    '',
+    '— The Seobot team',
+  ].join('\n');
+
+  const html = [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<body>',
+    '<p>Your article has been approved.</p>',
+    `<p><strong>Title:</strong> ${escapeHtml(articleTitle)}</p>`,
+    `<p><strong>Slug:</strong> ${escapeHtml(articleSlug)}</p>`,
+    '<p>The article is now published and visible through the public API.</p>',
+    `<p><a href="${escapeHtml(link)}">View article</a></p>`,
+    `<p>Or copy this link into your browser:<br>${escapeHtml(link)}</p>`,
+    '<p>&mdash; The Seobot team</p>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+
+  return { subject, text, html };
+}
+
+/**
+ * Письмо об отклонении статьи.
+ */
+export function articleDeclinedEmail(input: {
+  readonly articleSlug: string;
+  readonly articleTitle: string;
+  readonly reason: string;
+  readonly link: string;
+}): EmailMessage {
+  const { articleSlug, articleTitle, reason, link } = input;
+  const subject = `Article declined: ${articleTitle}`;
+  const text = [
+    'Your article was not approved',
+    '',
+    `Title:  ${articleTitle}`,
+    `Slug:   ${articleSlug}`,
+    '',
+    `Reason: ${reason}`,
+    '',
+    'You can review the article and regenerate it if needed.',
+    '',
+    link,
+    '',
+    '— The Seobot team',
+  ].join('\n');
+
+  const html = [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<body>',
+    '<p>Your article was not approved.</p>',
+    `<p><strong>Title:</strong> ${escapeHtml(articleTitle)}</p>`,
+    `<p><strong>Slug:</strong> ${escapeHtml(articleSlug)}</p>`,
+    `<p><strong>Reason:</strong> ${escapeHtml(reason)}</p>`,
+    '<p>You can review the article and regenerate it if needed.</p>',
+    `<p><a href="${escapeHtml(link)}">View article</a></p>`,
+    `<p>Or copy this link into your browser:<br>${escapeHtml(link)}</p>`,
+    '<p>&mdash; The Seobot team</p>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+
+  return { subject, text, html };
+}
+
 /** Письмо со ссылкой на смену пароля. */
 export function passwordResetEmail({ link }: EmailLinkInput): EmailMessage {
   const subject = 'Reset your Seobot password';

@@ -10,6 +10,7 @@
 export type { Db } from '@seobot/db';
 
 export * from './login';
+export * from './notifications';
 export * from './password';
 export * from './register';
 export * from './reset';

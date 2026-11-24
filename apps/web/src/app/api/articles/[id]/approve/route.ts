@@ -16,6 +16,7 @@
  */
 
 import { getDb } from '@seobot/db';
+import { notifyArticleApproved } from '@seobot/auth';
 import { getCurrentActor } from '@/lib/session';
 import { deliverArticlePublished } from '@/lib/webhook-delivery';
 
@@ -78,6 +79,14 @@ export async function POST(
   await deliverArticlePublished(db, id).catch((err: unknown) => {
     console.error('webhook-delivery-failed', err instanceof Error ? err.message : err);
   });
+
+  // Письмо владельцу: ошибки SMTP не роняют запрос — notifyArticleApproved
+  // сам ловит и логирует.
+  await notifyArticleApproved(db, id, process.env.APP_URL ?? 'http://localhost:3000').catch(
+    (err: unknown) => {
+      console.error('notify-approve-failed', err instanceof Error ? err.message : err);
+    },
+  );
 
   return Response.json({ id, status: 'ready' }, { status: 200 });
 }

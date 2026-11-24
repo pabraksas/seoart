@@ -18,6 +18,7 @@
  */
 
 import { getDb } from '@seobot/db';
+import { notifyArticleDeclined } from '@seobot/auth';
 import { validateReason } from '@/lib/editor-copy';
 import { getCurrentActor } from '@/lib/session';
 
@@ -77,6 +78,13 @@ export async function POST(
   if (updated.length === 0) {
     return Response.json({ error: 'conflict' }, { status: 409 });
   }
+
+  // Письмо владельцу: ошибки SMTP не роняют запрос.
+  await notifyArticleDeclined(db, id, safeReason, process.env.APP_URL ?? 'http://localhost:3000').catch(
+    (err: unknown) => {
+      console.error('notify-decline-failed', err instanceof Error ? err.message : err);
+    },
+  );
 
   return Response.json(
     { id, status: 'failed', declineReason: reason },
