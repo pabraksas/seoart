@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 
 import {
   ANGLE_MAX_LENGTH,
@@ -82,7 +82,7 @@ export function HeadlinesClient({ initial, projects, copy }: Props) {
     setBusy(true);
     setError(null);
     if (form.projectId === '') {
-      setError(copy.errors.title);
+      setError(copy.errorBanner);
       setBusy(false);
       return;
     }
@@ -99,7 +99,7 @@ export function HeadlinesClient({ initial, projects, copy }: Props) {
       });
       const data: { headline?: HeadlineItem; error?: string } = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const code = data.error ?? 'title';
+        const code = data.error ?? 'title_empty';
         setError(errorTextFor(code, copy));
         return;
       }
@@ -398,14 +398,17 @@ export function HeadlinesClient({ initial, projects, copy }: Props) {
 
 /** Код ошибки API → текст из словаря. */
 function errorTextFor(code: string, copy: HeadlineCopy): string {
-  if (code === 'title_too_short' || code === 'title_too_long' || code === 'title_missing') {
-    return copy.errors.title;
+  if (code === 'title_empty' || code === 'title_short' || code === 'title_long') {
+    return copy.errors[code];
   }
-  if (code === 'angle_too_long') {
+  if (code === 'angle') {
     return copy.errors.angle;
   }
-  if (code === 'scheduled_for_invalid') {
-    return copy.errors.scheduled;
+  if (code === 'scheduled_for_invalid' || code === 'scheduled_for_past') {
+    return copy.errors[code];
+  }
+  if (code === 'status') {
+    return copy.errors.status;
   }
   if (code === 'unauthorized') {
     return copy.errors.unauthorized;
