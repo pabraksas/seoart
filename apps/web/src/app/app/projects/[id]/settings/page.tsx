@@ -1,0 +1,113 @@
+import type { Metadata } from 'next';
+import Link from 'next/link';
+
+import { getDb } from '@seobot/db';
+import { getLocale } from '@/lib/i18n';
+import { getProfileCopy, type ProfileValues } from '@/lib/profile-copy';
+import { requireActor } from '@/lib/session';
+
+import { ProfileClient } from './profile-client';
+
+/** Строка таблицы projects: в SELECT колонки переименованы алиасами в camelCase. */
+interface Row extends ProfileValues {
+  id: string;
+  name: string;
+  url: string;
+}
+
+export async function generateMetadata({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}): Promise<Metadata> {
+  const locale = await getLocale();
+  const copy = getProfileCopy(locale);
+  const { id } = await params;
+  const rows: Array<{ name: string }> = await getDb().$client`
+    SELECT name FROM projects WHERE id = ${id} LIMIT 1
+  `;
+  const name = rows[0]?.name;
+  return { title: (name ? `${name} · ` : '') + copy.heading };
+}
+
+// Данные зависят от cookie и от состояния БД — страница за каждый запрос.
+export const instant = false;
+
+/**
+ * Настройки одного проекта: профиль сайта (Summary, Blog Theme, Key Features,
+ * Pricing, FAQ, Target Audience). Из этих полей шаг ideation берёт темы и углы
+ * подачи, поэтому страница и существует — дать агенту то, что краулер с сайта
+ * не вытащит.
+ *
+ * Значения приходят с сервера (первое заполнение формы без запроса к API),
+ * дальше клиент работает только через PATCH `/api/projects/:id/profile`.
+ */
+export default async function ProjectSettingsPage({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}) {
+  const actor = await requireActor();
+  const locale = await getLocale();
+  const copy = getProfileCopy(locale);
+  const { id } = await params;
+
+  const rows: Row[] = await getDb().$client`
+    SELECT id,
+           name,
+           url,
+           profile_summary AS "summary",
+           blog_theme AS "blogTheme",
+           key_features AS "keyFeatures",
+           pricing_notes AS "pricingNotes",
+           faq_notes AS "faqNotes",
+           target_audience AS "targetAudience"
+    FROM projects
+    WHERE id = ${id} AND account_id = ${actor.account.id}
+    LIMIT 1
+  `;
+  const project = rows[0];
+
+  if (project === undefined) {
+    return (
+      <div className="space-y-4">
+        <p className="text-neutral-600">{copy.projectNotFound}</p>
+        <Link href="/app" className="text-sm underline">
+          {copy.backCta}
+        </Link>
+      </div>
+    );
+  }
+
+  const initial: ProfileValues = {
+    summary: project.summary,
+    blogTheme: project.blogTheme,
+    keyFeatures: project.keyFeatures,
+    pricingNotes: project.pricingNotes,
+    faqNotes: project.faqNotes,
+    targetAudience: project.targetAudience,
+  };
+
+  return (
+    <div className="space-y-8">
+      <div>
+        <Link
+          href={`/app/projects/${project.id}`}
+          className="text-sm text-neutral-500 underline"
+        >
+          {copy.backCta}
+        </Link>
+      </div>
+
+      <header className="space-y-3">
+        <h1 className="text-3xl font-semibold tracking-tight">
+          {copy.heading}: <span className="text-neutral-500">{project.name}</span>
+        </h1>
+        <p className="max-w-2xl text-neutral-600">{project.url}</p>
+        <p className="max-w-2xl text-sm text-neutral-500">{copy.lead}</p>
+      </header>
+
+      <ProfileClient projectId={project.id} copy={copy} initial={initial} />
+    </div>
+  );
+}

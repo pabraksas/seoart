@@ -31,6 +31,21 @@ export const projects = pgTable(
     language: text('language').notNull().default('en'),
     /** Выжимка о бренде, которую собирает шаг crawl и используют остальные. */
     brandSummary: text('brand_summary'),
+    // Поля профиля сайта, которые заполняет человек (Settings → General &
+    // Target Audience). Из них ideation берёт темы и углы подачи; пустое поле
+    // — «не задано», агент опирается на brandSummary из краула.
+    /** Коротко: что это за сайт и чем он полезен. */
+    profileSummary: text('profile_summary'),
+    /** О чём блог: влияет на выбор тем и заголовков сильнее остальных полей. */
+    blogTheme: text('blog_theme'),
+    /** Ключевые преимущества и выгоды продукта. */
+    keyFeatures: text('key_features'),
+    /** Как устроена оплата и тарифы. */
+    pricingNotes: text('pricing_notes'),
+    /** Вопросы и ответы о продукте, которые важно подсвечивать в статьях. */
+    faqNotes: text('faq_notes'),
+    /** Для кого пишем: аудитория, её задачи и язык разговора. */
+    targetAudience: text('target_audience'),
     mode: projectMode('mode').notNull().default('review'),
     postsPerWeek: integer('posts_per_week').notNull().default(1),
     /** 0 = воскресенье … 6 = суббота; null — день не задан. */
