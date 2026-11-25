@@ -107,3 +107,13 @@ export const subscriptionStatus = pgEnum('subscription_status', [
   'canceled',
   'incomplete',
 ]);
+
+/**
+ * Что делать, когда денежный бюджет тарифа исчерпан.
+ *
+ * `free` — продолжить на бесплатных моделях (`FREE_MODEL_STRONG`/`FREE_MODEL_FAST`):
+ * статья дописывается, деньги не тратятся, кредит за статью списывается так же.
+ * `pause` — жёсткая пауза: задачи не ставятся в очередь, пока клиент не купит
+ * кредиты или не дождётся нового периода. Выбор за админкой (`accounts.budget_policy`).
+ */
+export const budgetPolicy = pgEnum('budget_policy', ['free', 'pause']);

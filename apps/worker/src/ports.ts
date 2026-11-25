@@ -7,10 +7,10 @@
  * откуда взялись ключи и URL.
  */
 
-import { runPipeline } from '@seobot/agents';
+import { runPipeline, type StepName } from '@seobot/agents';
 import { getDb, type Db } from '@seobot/db';
 import { getEnv, type Env } from '@seobot/shared';
-import { buildPipelineDeps, llmModelLabel } from './deps';
+import { buildPipelineDeps, llmModelLabel, type DepsOptions } from './deps';
 import type { ArticleGeneratePorts } from './generate';
 import type { IdeationJobPorts } from './ideation-job';
 import { createRepository, type Repository } from './repository';
@@ -39,13 +39,16 @@ export function createRuntime(env: Env = getEnv(), db: Db = getDb()): WorkerRunt
   const repo = createRepository(db);
   const generatePorts: ArticleGeneratePorts = {
     repo,
-    buildDeps: (language: string) => buildPipelineDeps(language, env),
-    modelLabel: (step) => llmModelLabel(step, env),
+    buildDeps: (language: string, options: DepsOptions) =>
+      buildPipelineDeps(language, env, options),
+    modelLabel: (step: StepName, options: DepsOptions) => llmModelLabel(step, env, options),
+    markupPercent: env.CLIENT_MARKUP_PERCENT,
     runPipeline,
   };
   const ideationPorts: IdeationJobPorts = {
     repo,
-    buildDeps: (language: string) => buildPipelineDeps(language, env),
+    buildDeps: (language: string, options: DepsOptions) =>
+      buildPipelineDeps(language, env, options),
   };
   return { env, db, repo, generatePorts, ideationPorts };
 }

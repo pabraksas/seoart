@@ -23,6 +23,17 @@ export const plans = pgTable('plans', {
   priceUsd: numeric('price_usd', { precision: 10, scale: 2 })
     .notNull()
     .default(sql`0`),
+  /**
+   * Денежный бюджет периода в долларах: сколько реально стоит нам прогон
+   * статей клиента, пока тариф считается оплаченным. По умолчанию равен
+   * `price_usd` (см. миграцию 0008): $49 тарифа → $49 расходов на LLM.
+   * Отдельная колонка, а не `price_usd`, потому что наценка (`CLIENT_MARKUP_PERCENT`)
+   * делает цену для клиента выше нашей себестоимости, и бюджет — именно про
+   * себестоимость: его меняют независимо от прайса.
+   */
+  budgetUsd: numeric('budget_usd', { precision: 10, scale: 2 })
+    .notNull()
+    .default(sql`0`),
   creditsPerPeriod: integer('credits_per_period').notNull(),
   maxProjects: integer('max_projects').notNull(),
   isActive: boolean('is_active').notNull().default(true),
@@ -71,5 +82,12 @@ export const subscriptions = pgTable('subscriptions', {
   status: subscriptionStatus('status').notNull().default('incomplete'),
   currentPeriodEnd: timestamptz('current_period_end'),
   creditsSnapshot: integer('credits_snapshot'),
+  /**
+   * Денежный бюджет, выданный на этом периоде. `NULL` — подписка до появления
+   * бюджетов (исторические строки): тогда берут `plans.budget_usd`. Как и
+   * `credits_snapshot`, снимок защищает историю от правок тарифной сетки:
+   * изменив бюджет Growth, уже оплаченный период мы не трогаем.
+   */
+  budgetSnapshot: numeric('budget_snapshot', { precision: 10, scale: 2 }),
   ...timestamps(),
 });

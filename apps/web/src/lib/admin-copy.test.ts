@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { BUDGET_POLICIES } from '@seobot/shared';
+
 import { CREDIT_REASONS, type AdminErrorCode } from './admin-data';
 import { adminErrorText, fill, getAdminCopy, type AdminCopy } from './admin-copy';
 
@@ -30,6 +32,16 @@ function stringsOf(value: unknown): string[] {
     return Object.values(value).flatMap(stringsOf);
   }
   return [];
+}
+
+/** Все листовые пути словаря, включая вложенные (`policies.free`). */
+function keysOf(value: unknown, prefix = ''): string[] {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    return Object.entries(value as Record<string, unknown>)
+      .flatMap(([key, nested]) => keysOf(nested, prefix === '' ? key : `${prefix}.${key}`))
+      .sort();
+  }
+  return [prefix];
 }
 
 describe('getAdminCopy', () => {
@@ -135,7 +147,7 @@ describe('колонки таблиц', () => {
     }
   };
 
-  it('у таблицы аккаунтов подписаны все шесть колонок', () => {
+  it('у таблицы аккаунтов подписаны все восемь колонок', () => {
     for (const locale of LOCALES) {
       check(getAdminCopy(locale), [
         'account',
@@ -144,6 +156,8 @@ describe('колонки таблиц', () => {
         'articles',
         'llmCalls',
         'cost',
+        'clientCost',
+        'margin',
       ]);
     }
   });
@@ -158,5 +172,94 @@ describe('колонки таблиц', () => {
         expect(label.length).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('в журнале вызовов есть колонка цены для клиента', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      expect(copy.callsColumns.clientCost.trim().length).toBeGreaterThan(0);
+      expect(copy.callsColumns.clientCost).not.toBe(copy.callsColumns.cost);
+    }
+  });
+});
+
+describe('три денежные колонки: реально, клиенту, разница', () => {
+  it('en и ru имеют одинаковый набор ключей словаря', () => {
+    expect(keysOf(getAdminCopy('en'))).toEqual(keysOf(getAdminCopy('ru')));
+  });
+
+  it('колонки подписаны разными словами, итоги — тоже', () => {
+    for (const locale of LOCALES) {
+      const { columns, totals } = getAdminCopy(locale);
+      const labels = [columns.cost, columns.clientCost, columns.margin];
+      for (const label of labels) {
+        expect(label.trim().length).toBeGreaterThan(0);
+      }
+      expect(new Set(labels).size).toBe(labels.length);
+
+      const totalsLabels = [totals.cost, totals.clientCost, totals.margin];
+      for (const label of totalsLabels) {
+        expect(label.trim().length).toBeGreaterThan(0);
+      }
+    }
+  });
+});
+
+describe('политика бюджета', () => {
+  it('подписаны обе политики enum, тексты различаются', () => {
+    for (const locale of LOCALES) {
+      const { policies } = getAdminCopy(locale);
+      expect(Object.keys(policies).sort()).toEqual([...BUDGET_POLICIES].sort());
+
+      const labels = BUDGET_POLICIES.map((policy) => policies[policy].trim());
+      for (const label of labels) {
+        expect(label.length).toBeGreaterThan(0);
+      }
+      expect(new Set(labels).size).toBe(labels.length);
+    }
+  });
+
+  it('ru не копирует en в новых строках', () => {
+    const en = getAdminCopy('en');
+    const ru = getAdminCopy('ru');
+    expect(ru.policyTitle).not.toBe(en.policyTitle);
+    expect(ru.policySubmit).not.toBe(en.policySubmit);
+    for (const policy of BUDGET_POLICIES) {
+      expect(ru.policies[policy]).not.toBe(en.policies[policy]);
+    }
+  });
+
+  it('подсказка бюджета, «сейчас» и баннер сохранения содержат подстановки', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      for (const token of ['{budget}', '{spent}', '{left}']) {
+        expect(copy.policyBudget).toContain(token);
+      }
+      expect(copy.policyNow).toContain('{policy}');
+      for (const token of ['{name}', '{policy}']) {
+        expect(copy.policyApplied).toContain(token);
+      }
+    }
+  });
+
+  it('баннер сохранения собирается целиком и для pause, и для free', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      for (const policy of BUDGET_POLICIES) {
+        const notice = fill(copy.policyApplied, { name: 'yandex.ru', policy: copy.policies[policy] });
+        expect(notice).toContain('yandex.ru');
+        expect(notice).toContain(copy.policies[policy]);
+        expect(notice).not.toContain('{');
+      }
+    }
+  });
+
+  it('строка бюджета аккаунта собирается из трёх чисел', () => {
+    const copy = getAdminCopy('ru');
+    const line = fill(copy.policyBudget, { budget: '$60', spent: '$0.012', left: '$59.988' });
+    expect(line).toContain('$60');
+    expect(line).toContain('$0.012');
+    expect(line).toContain('$59.988');
+    expect(line).not.toContain('{');
   });
 });

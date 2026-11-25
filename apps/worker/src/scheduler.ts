@@ -26,21 +26,28 @@
  * нет, а пакеты править нельзя.
  */
 
-import { AppError } from '@seobot/shared';
+import { AppError, DEFAULT_CLIENT_MARKUP_PERCENT, type BudgetPolicy } from '@seobot/shared';
 import type { EnvSource } from '@seobot/shared';
 import type { Queue } from 'bullmq';
+import {
+  budgetDecision,
+  expectedArticleClientUsd,
+  type BudgetDecision,
+} from './budget';
 import {
   createArticleGenerateQueue,
   enqueueArticleGenerate,
   type ArticleGenerateJobData,
   type ArticleGenerateJobResult,
 } from './queues';
+import type { DepsOptions } from './deps';
 import { describeError } from './errors';
 import { plannedFromSeed, runIdeationForProject, type IdeationJobPorts } from './ideation-job';
 import { nextRunAt } from './schedule';
 import { slugifyTitle, uniqueSlug } from './slug';
 import { createRuntime } from './ports';
 import type {
+  AccountBudget,
   DueProject,
   PlannedHeadline,
   PlannedIdea,
@@ -65,6 +72,14 @@ export const PROJECTS_PER_TICK = 20;
  * про регулярность публикаций, а не про «мы знаем, что у вас кончились деньги».
  */
 export const NO_CREDITS_RETRY_MS = 3_600_000;
+
+/**
+ * На сколько отложить проект с исчерпанным денежным бюджетом и политикой
+ * `pause`. Та же пауза, что и для кредитов (`NO_CREDITS_RETRY_MS`): покупка
+ * кредитов или новый платёжный период должны подхватиться быстро, а проверка
+ * бюджета дешёвая — два запроса к базе на проект.
+ */
+export const NO_BUDGET_RETRY_MS = NO_CREDITS_RETRY_MS;
 
 /**
  * Интервал тика из `SCHEDULER_TICK_MS` в миллисекундах.
@@ -103,6 +118,14 @@ export interface SchedulerPorts {
   readonly limit?: number;
   /** Пауза для проекта без кредитов (по умолчанию `NO_CREDITS_RETRY_MS`). */
   readonly noCreditsRetryMs?: number;
+  /** Пауза для проекта на паузе по бюджету (по умолчанию `NO_BUDGET_RETRY_MS`). */
+  readonly noBudgetRetryMs?: number;
+  /**
+   * Наценка для запасной оценки цены статьи, процентов сверху
+   * (по умолчанию `DEFAULT_CLIENT_MARKUP_PERCENT`). Нужна, только если истории
+   * затрат у аккаунта ещё нет: медиана считается по уже посчитанным суммам.
+   */
+  readonly markupPercent?: number;
   /**
    * Онбординг идей: чем наполнить очередь проекта, у которого её нет. Без него
    * пустая очередь остаётся штатным пропуском `no_ideas` — так работают тесты
@@ -116,6 +139,7 @@ export type ProjectTickOutcome =
   | 'scheduled'
   | 'no_ideas'
   | 'no_credits'
+  | 'no_budget'
   | 'stale_slot'
   | 'duplicate';
 
@@ -151,6 +175,82 @@ type TickTopic =
   | ({ readonly kind: 'idea' } & PlannedIdea);
 
 /**
+ * Итог проверки денежного бюджета одного проекта: решение и цифры, по которым
+ * оно принято. Цифры возвращаем вместе с решением, потому что единственное, что
+ * по ним потом разбираются (почему у клиента бесплатные модели), — это лог.
+ */
+export interface ProjectBudget {
+  readonly decision: BudgetDecision;
+  readonly budgetUsd: number;
+  readonly spentUsd: number;
+  readonly expectedClientUsd: number;
+  readonly policy: BudgetPolicy;
+}
+
+/**
+ * Бюджет проекта: аккаунт → потрачено → медиана цены статьи → решение.
+ *
+ * Проверка стоит ДО темы тика и до списания кредита. Порядок принципиальный:
+ * `pause` должна означать «ни статьи, ни кредита, ни обращения к модели», а
+ * онбординг идей (`pickTopicForTick`) тоже ходит в модель и тоже стоит денег.
+ *
+ * Аккаунта в базе нет — считаем обычный режим и громко пишем в errorLog:
+ * молча поставить проект на паузу из-за собственной ошибки запроса было бы
+ * хуже, чем пропустить тик клиенту, у которого всё в порядке.
+ */
+export async function resolveProjectBudget(
+  project: DueProject,
+  ports: SchedulerPorts,
+): Promise<ProjectBudget> {
+  const errorLog = ports.errorLog ?? ((message: string): void => console.error(message));
+  const accountId = project.accountId;
+
+  const snapshot: AccountBudget | null = await ports.repo.accountBudget(accountId);
+  if (snapshot === null) {
+    errorLog(
+      `scheduler: проект «${project.name}» — аккаунт ${accountId} не найден, ` +
+        'бюджет не проверить; пишу обычными моделями',
+    );
+    return {
+      decision: 'normal',
+      budgetUsd: 0,
+      spentUsd: 0,
+      expectedClientUsd: 0,
+      policy: 'free',
+    };
+  }
+
+  const expected = await ports.repo.expectedArticleCost(accountId);
+  const expectedClientUsd = expectedArticleClientUsd(
+    expected.medianClientUsd,
+    ports.markupPercent ?? DEFAULT_CLIENT_MARKUP_PERCENT,
+  );
+  const decision = budgetDecision({
+    budgetUsd: snapshot.budgetUsd,
+    spentUsd: snapshot.spentUsd,
+    expectedClientUsd,
+    policy: snapshot.policy,
+  });
+
+  return {
+    decision,
+    budgetUsd: snapshot.budgetUsd,
+    spentUsd: snapshot.spentUsd,
+    expectedClientUsd,
+    policy: snapshot.policy,
+  };
+}
+
+/** Строка о бюджете в лог: её читают, когда объясняют клиенту бесплатный прогон. */
+function describeBudget(project: DueProject, budget: ProjectBudget): string {
+  return (
+    `scheduler: «${project.name}» — бюджет $${budget.budgetUsd.toFixed(2)}, ` +
+    `потрачено $${budget.spentUsd.toFixed(2)}, ожидаемая цена статьи ` +
+    `$${budget.expectedClientUsd.toFixed(4)}, политика «${budget.policy}» → ${budget.decision}`
+  );
+}
+
+/**
  * Тема тика: сначала planned-headline проекта (заголовок, назначенный
  * клиентом), затем очередь идей, и если она пуста — онбординг.
  *
@@ -167,6 +267,7 @@ async function pickTopicForTick(
   project: DueProject,
   ports: SchedulerPorts,
   at: Date,
+  depsOptions: DepsOptions,
 ): Promise<TickTopic | null> {
   const headline = await ports.repo.nextPlannedHeadline(project.id, at);
   if (headline !== null) {
@@ -193,6 +294,9 @@ async function pickTopicForTick(
     now: (): Date => at,
     log: ports.log,
     errorLog: ports.errorLog,
+    // Онбординг пишет в ту же очередь идей, из которой сейчас родится статья:
+    // при исчерпанном бюджете он тоже обязан идти на бесплатных моделях.
+    freeOnly: depsOptions.freeOnly === true,
   });
   if (seeded === null) {
     return null;
@@ -207,10 +311,15 @@ async function pickTopicForTick(
 }
 
 /**
- * Один проект: идея → slug → статья + кредит + задача → новый слот.
+ * Один проект: бюджет → идея → slug → статья + кредит + задача → новый слот.
  *
  * Транзакцию со списанием делает `repo.scheduleArticle`; постановка задачи в
  * очередь происходит внутри неё, поэтому кредит без задачи не остаётся.
+ *
+ * Денежный бюджет проверяется первым — до темы тика и до транзакции. Причина не
+ * в экономии запросов, а в обещании политики `pause`: «бюджет кончился» должно
+ * означать ноль списанных кредитов и ноль обращений к модели, а кредит
+ * списывается именно здесь, внутри `scheduleArticle`.
  */
 export async function tickProject(
   project: DueProject,
@@ -219,7 +328,23 @@ export async function tickProject(
   const at = ports.now?.() ?? new Date();
   const log = ports.log ?? ((message: string): void => console.log(message));
 
-  const topic = await pickTopicForTick(project, ports, at);
+  const budget = await resolveProjectBudget(project, ports);
+  if (budget.decision === 'pause') {
+    const retryAt = new Date(at.getTime() + (ports.noBudgetRetryMs ?? NO_BUDGET_RETRY_MS));
+    await ports.repo.shiftNextRun(project.id, retryAt);
+    log(
+      `${describeBudget(project, budget)}: статья не создана, кредит не списан; ` +
+        `вернёмся к ${retryAt.toISOString()}`,
+    );
+    return 'no_budget';
+  }
+  const freeOnly = budget.decision === 'free';
+  if (freeOnly) {
+    log(`${describeBudget(project, budget)}: пишу бесплатными моделями`);
+  }
+  const depsOptions: DepsOptions = { freeOnly };
+
+  const topic = await pickTopicForTick(project, ports, at, depsOptions);
   if (topic === null) {
     const next = projectNextRunAt(project, at);
     await ports.repo.shiftNextRun(project.id, next);
@@ -254,12 +379,16 @@ export async function tickProject(
       const enqueued = await enqueueArticleGenerate(ports.queue, {
         articleId,
         projectId: project.id,
+        // Решение о моделях живёт в задаче: обработчик может начаться через
+        // минуту, в другой процесс и с другим остатком бюджета.
+        ...(freeOnly ? { freeOnly: true } : {}),
       });
       const label = enqueued.outcome === 'queued' ? 'поставлена задача' : 'задача уже в очереди';
       const origin = isHeadline ? 'headline' : 'идея';
       log(
         `scheduler: «${project.name}» → ${label} ${enqueued.jobId} (статья ${articleId}, slug «${slug}», ` +
-          `${origin} «${topic.title}»); следующий слот ${next.toISOString()}`,
+          `${origin} «${topic.title}», ${freeOnly ? 'бесплатные модели' : 'обычные модели'}); ` +
+          `следующий слот ${next.toISOString()}`,
       );
     },
   });

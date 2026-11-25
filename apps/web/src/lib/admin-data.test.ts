@@ -5,14 +5,18 @@ import {
   CREDIT_DELTA_LIMIT,
   CREDIT_REASONS,
   RECENT_LIMIT,
+  budgetPolicyOf,
+  diffUsdMicro,
   formatCost,
   formatDelta,
   formatMoment,
   fromUsdMicro,
   goesNegative,
+  isBudgetPolicy,
   isCreditReason,
   isUuid,
   isoOf,
+  parseBudgetPolicyCommand,
   parseCreditsCommand,
   sumUsd,
   toAccountView,
@@ -256,6 +260,10 @@ describe('приведение строк БД', () => {
     articles: '5',
     llm_calls: '38',
     cost_usd: '1.234567',
+    client_cost_usd: '1.500000',
+    budget_usd: '49.00',
+    budget_spent_usd: '12.50',
+    budget_policy: 'pause',
   };
 
   it('числа из строк, себестоимость — нормализованная строка', () => {
@@ -267,10 +275,16 @@ describe('приведение строк БД', () => {
       articles: 5,
       llmCalls: 38,
       costUsd: '1.234567',
+      clientCostUsd: '1.5',
+      marginUsd: '0.265433',
+      budgetUsd: '49',
+      budgetSpentUsd: '12.5',
+      budgetRemainingUsd: '36.5',
+      budgetPolicy: 'pause',
     });
   });
 
-  it('нулевой аккаунт без вызовов: всё по нулям, а не NaN', () => {
+  it('нулевой аккаунт без вызовов: всё по нулям и политика free, а не NaN', () => {
     expect(
       toAccountView({
         id: ACCOUNT_ID,
@@ -280,6 +294,10 @@ describe('приведение строк БД', () => {
         articles: null,
         llm_calls: null,
         cost_usd: null,
+        client_cost_usd: null,
+        budget_usd: null,
+        budget_spent_usd: null,
+        budget_policy: null,
       }),
     ).toEqual({
       id: ACCOUNT_ID,
@@ -289,7 +307,23 @@ describe('приведение строк БД', () => {
       articles: 0,
       llmCalls: 0,
       costUsd: '0',
+      clientCostUsd: '0',
+      marginUsd: '0',
+      budgetUsd: '0',
+      budgetSpentUsd: '0',
+      budgetRemainingUsd: '0',
+      budgetPolicy: 'free',
     });
+  });
+
+  it('перерасход бюджета: остаток ноль, а не минус', () => {
+    const spent = toAccountView({ ...row, budget_usd: '49', budget_spent_usd: '60' });
+    expect(spent.budgetRemainingUsd).toBe('0');
+    expect(spent.budgetSpentUsd).toBe('60');
+  });
+
+  it('незнакомая политика из БД показывается как `free`', () => {
+    expect(toAccountView({ ...row, budget_policy: 'unlimited' }).budgetPolicy).toBe('free');
   });
 
   it('отрицательный баланс показываем как есть', () => {
@@ -306,6 +340,8 @@ describe('приведение строк БД', () => {
         prompt_tokens: '100',
         completion_tokens: '50',
         cost_usd: '0.001',
+        client_cost_usd: '0.0012',
+        markup_percent: '20',
         created_at: new Date('2026-11-24T15:04:05.000Z'),
       }),
     ).toEqual({
@@ -316,8 +352,28 @@ describe('приведение строк БД', () => {
       promptTokens: 100,
       completionTokens: 50,
       costUsd: '0.001',
+      clientCostUsd: '0.0012',
+      markupPercent: 20,
       createdAt: '2026-11-24T15:04:05.000Z',
     });
+  });
+
+  it('вызов LLM до наценки: клиентская цена 0 и markupPercent 0', () => {
+    const view = toLlmCallView({
+      id: 'call-2',
+      account_name: 'example.com',
+      step: 'write',
+      model: 'baidu/ernie',
+      prompt_tokens: '1',
+      completion_tokens: '1',
+      cost_usd: '0.5',
+      client_cost_usd: '0',
+      markup_percent: null,
+      created_at: null,
+    });
+    expect(view.costUsd).toBe('0.5');
+    expect(view.clientCostUsd).toBe('0');
+    expect(view.markupPercent).toBe(0);
   });
 
   it('журнал кредитов: отрицательный delta сохраняется', () => {
@@ -361,6 +417,10 @@ describe('totalsOf', () => {
       articles: '3',
       llm_calls: '4',
       cost_usd: '0.1',
+      client_cost_usd: '0.12',
+      budget_usd: '0',
+      budget_spent_usd: '0.12',
+      budget_policy: 'free',
     }),
     toAccountView({
       id: 'b',
@@ -370,6 +430,10 @@ describe('totalsOf', () => {
       articles: '0',
       llm_calls: '0',
       cost_usd: '0.2',
+      client_cost_usd: '0.2',
+      budget_usd: '99',
+      budget_spent_usd: '0',
+      budget_policy: 'pause',
     }),
   ];
 
@@ -381,6 +445,8 @@ describe('totalsOf', () => {
       articles: 3,
       llmCalls: 4,
       costUsd: '0.3',
+      clientCostUsd: '0.32',
+      marginUsd: '0.02',
     });
   });
 
@@ -392,7 +458,95 @@ describe('totalsOf', () => {
       articles: 0,
       llmCalls: 0,
       costUsd: '0',
+      clientCostUsd: '0',
+      marginUsd: '0',
     });
+  });
+});
+
+describe('бюджетная политика: разбор и суммы', () => {
+  it('parseBudgetPolicyCommand принимает `pause` и `free`', () => {
+    expect(
+      parseBudgetPolicyCommand({ accountId: ACCOUNT_ID, policy: 'pause' }),
+    ).toEqual({ ok: true, value: { accountId: ACCOUNT_ID, policy: 'pause' } });
+    expect(
+      parseBudgetPolicyCommand({ accountId: ACCOUNT_ID, policy: 'free' }),
+    ).toEqual({ ok: true, value: { accountId: ACCOUNT_ID, policy: 'free' } });
+  });
+
+  it('parseBudgetPolicyCommand: неизвестные поля игнорируются', () => {
+    expect(
+      parseBudgetPolicyCommand({
+        accountId: ACCOUNT_ID,
+        policy: 'pause',
+        credits: 999999,
+        id: 'whatever',
+      }),
+    ).toEqual({ ok: true, value: { accountId: ACCOUNT_ID, policy: 'pause' } });
+  });
+
+  it('parseBudgetPolicyCommand: не объект — `body`', () => {
+    for (const body of [null, undefined, [], 'nope', 42, true]) {
+      expect(parseBudgetPolicyCommand(body)).toEqual({ ok: false, error: 'body' });
+    }
+  });
+
+  it('parseBudgetPolicyCommand: битый accountId — `accountId`', () => {
+    expect(parseBudgetPolicyCommand({ policy: 'pause' })).toEqual({
+      ok: false,
+      error: 'accountId',
+    });
+    expect(parseBudgetPolicyCommand({ accountId: 'abc', policy: 'pause' })).toEqual({
+      ok: false,
+      error: 'accountId',
+    });
+  });
+
+  it('parseBudgetPolicyCommand: политика вне enum — `body`', () => {
+    for (const policy of ['PAUSE', 'stop', '', 'бесплатно', null, 1, ['free']]) {
+      expect(parseBudgetPolicyCommand({ accountId: ACCOUNT_ID, policy })).toEqual({
+        ok: false,
+        error: 'body',
+      });
+    }
+    expect(parseBudgetPolicyCommand({ accountId: ACCOUNT_ID })).toEqual({
+      ok: false,
+      error: 'body',
+    });
+  });
+
+  it('isBudgetPolicy и budgetPolicyOf: enum проходит, мусор — `free`', () => {
+    expect(isBudgetPolicy('free')).toBe(true);
+    expect(isBudgetPolicy('pause')).toBe(true);
+    expect(isBudgetPolicy('PAUSE')).toBe(false);
+    expect(budgetPolicyOf('pause')).toBe('pause');
+    expect(budgetPolicyOf('unlimited')).toBe('free');
+    expect(budgetPolicyOf(null)).toBe('free');
+  });
+
+  it('diffUsdMicro: точная разница и отсечка ниже нуля', () => {
+    expect(diffUsdMicro('1.500000', '1.234567')).toBe('0.265433');
+    expect(diffUsdMicro('49', '60')).toBe('0');
+    expect(diffUsdMicro(null, '1')).toBe('0');
+    expect(diffUsdMicro('0.32', '0.3')).toBe('0.02');
+  });
+
+  it('маржа аккаунта не бывает отрицательной даже на битовых данных', () => {
+    const view = toAccountView({
+      id: 'c',
+      name: 'c',
+      credits: '0',
+      projects: '0',
+      articles: '0',
+      llm_calls: '1',
+      cost_usd: '1.0',
+      client_cost_usd: '0.4',
+      budget_usd: '0',
+      budget_spent_usd: '0',
+      budget_policy: 'free',
+    });
+    expect(view.marginUsd).toBe('0');
+    expect(view.clientCostUsd).toBe('0.4');
   });
 });
 

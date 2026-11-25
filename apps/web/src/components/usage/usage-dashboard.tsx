@@ -20,6 +20,7 @@ export interface UsageStepRow {
   promptTokens: number;
   completionTokens: number;
   costUsd: number;
+  clientCostUsd: number;
   calls: number;
 }
 
@@ -29,6 +30,7 @@ export interface UsageDayRow {
   promptTokens: number;
   completionTokens: number;
   costUsd: number;
+  clientCostUsd: number;
   articles: number;
 }
 
@@ -42,6 +44,7 @@ export interface UsageArticleRow {
   promptTokens: number;
   completionTokens: number;
   costUsd: number;
+  clientCostUsd: number;
   publishedAt: string | null;
 }
 
@@ -50,6 +53,7 @@ export interface UsageTotals {
   completionTokens: number;
   totalTokens: number;
   costUsd: number;
+  clientCostUsd: number;
   calls: number;
   articles: number;
 }
@@ -84,6 +88,8 @@ interface Props {
     byStep: { heading: string; step: string; promptTokens: string; completionTokens: string; cost: string; calls: string; empty: string };
     byModel: { heading: string; model: string; promptTokens: string; completionTokens: string; cost: string; calls: string; empty: string };
     articles: { heading: string; title: string; project: string; tokens: string; cost: string; date: string; empty: string };
+    /** Пояснение под KPI «Стоимость»: откуда берётся цена для клиента. */
+    costNote: string;
     empty: string;
   };
   projects: Array<{ id: string; name: string }>;
@@ -185,7 +191,7 @@ export function UsageDashboard({ copy, projects }: Props) {
             <KpiCard label={copy.kpi.totalTokens} value={formatTokens(totals.totalTokens)} />
             <KpiCard label={copy.kpi.promptTokens} value={formatTokens(totals.promptTokens)} />
             <KpiCard label={copy.kpi.completionTokens} value={formatTokens(totals.completionTokens)} />
-            <KpiCard label={copy.kpi.cost} value={formatCostUsd(totals.costUsd)} />
+            <KpiCard label={copy.kpi.cost} value={formatCostUsd(totals.clientCostUsd)} />
             <KpiCard label={copy.kpi.articles} value={String(countArticles(totals.articles))} />
             <KpiCard
               label={copy.kpi.averagePerArticle}
@@ -194,6 +200,7 @@ export function UsageDashboard({ copy, projects }: Props) {
               )}
             />
           </dl>
+          <p className="-mt-2 text-xs text-neutral-500">{copy.costNote}</p>
 
           <section className="space-y-3">
             <h2 className="text-lg font-semibold tracking-tight">{copy.byDay.heading}</h2>
@@ -209,7 +216,7 @@ export function UsageDashboard({ copy, projects }: Props) {
                         key={row.date}
                         className="group relative flex-1 rounded-t-sm bg-neutral-800"
                         style={{ height: `${Math.max(barPercent(tokens, maxDayTokens), tokens > 0 ? 4 : 0)}%` }}
-                        title={`${formatDay(row.date)} — ${formatTokens(tokens)} ${copy.byDay.tokens} · ${formatCostUsd(row.costUsd)}`}
+                        title={`${formatDay(row.date)} — ${formatTokens(tokens)} ${copy.byDay.tokens} · ${formatCostUsd(row.clientCostUsd)}`}
                       />
                     );
                   })}
@@ -268,7 +275,7 @@ export function UsageDashboard({ copy, projects }: Props) {
                       <p className="truncate text-sm text-neutral-500">{article.projectName}</p>
                     </div>
                     <span className="text-sm text-neutral-500">{formatTokens(article.promptTokens + article.completionTokens)}</span>
-                    <span className="text-sm text-neutral-500">{formatCostUsd(article.costUsd)}</span>
+                    <span className="text-sm text-neutral-500">{formatCostUsd(article.clientCostUsd)}</span>
                     <span className="text-sm text-neutral-500">{formatDay(article.publishedAt)}</span>
                   </li>
                 ))}
@@ -339,7 +346,7 @@ function BreakdownTable({
                 <td className="px-4 py-2 font-medium text-neutral-900">{nameOf(row)}</td>
                 <td className="px-4 py-2 text-right text-neutral-700">{formatTokens(row.promptTokens)}</td>
                 <td className="px-4 py-2 text-right text-neutral-700">{formatTokens(row.completionTokens)}</td>
-                <td className="px-4 py-2 text-right text-neutral-700">{formatCostUsd(row.costUsd)}</td>
+                <td className="px-4 py-2 text-right text-neutral-700">{formatCostUsd(row.clientCostUsd)}</td>
                 <td className="px-4 py-2 text-right text-neutral-700">{row.calls}</td>
               </tr>
             ))}

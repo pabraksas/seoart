@@ -6,11 +6,13 @@ import { createBillingProvider } from '@seobot/shared';
 import {
   getAccountBilling,
   listBillingPlans,
+  loadAccountBudget,
   sqlOf,
 } from '@/lib/billing';
 import { getBillingCopy } from '@/lib/billing-copy';
 import { getLocale } from '@/lib/i18n';
 import { requireActor } from '@/lib/session';
+import { BudgetBlock } from '@/components/billing/budget-block';
 
 import { BillingClient, type BillingQueryStatus } from './billing-client';
 
@@ -32,7 +34,8 @@ export async function generateMetadata(): Promise<Metadata> {
 export const instant = false;
 
 /**
- * `/app/billing` — тарифы, кнопка Subscribe, подписка и журнал кредитов.
+ * `/app/billing` — тарифы, кнопка Subscribe, денежный бюджет тарифа, подписка
+ * и журнал кредитов.
  *
  * Страница знает о платежах ровно два факта: настроен ли провайдер
  * (`checkoutReady`) и что лежит в базе. Она не считает цены и не решает,
@@ -49,9 +52,10 @@ export default async function BillingPage({
   const query = await searchParams;
 
   const sql = sqlOf(getDb());
-  const [plans, billing] = await Promise.all([
+  const [plans, billing, budget] = await Promise.all([
     listBillingPlans(sql),
     getAccountBilling(sql, actor.account.id),
+    loadAccountBudget(sql, actor.account.id),
   ]);
 
   const provider = createBillingProvider();
@@ -62,6 +66,8 @@ export default async function BillingPage({
         <h1 className="text-3xl font-semibold tracking-tight">{copy.heading}</h1>
         <p className="max-w-2xl text-neutral-600">{copy.lead}</p>
       </header>
+
+      <BudgetBlock budget={budget} copy={copy} locale={locale} />
 
       <BillingClient
         plans={plans}

@@ -828,6 +828,7 @@ export const en = {
       date: 'Date',
       empty: 'No finished articles in this period yet.',
     },
+    costNote: 'Your price = API cost + 20%.',
     empty: 'Nothing to count yet: the agent has not finished a run in this period.',
   },
 
@@ -838,6 +839,7 @@ export const en = {
     credits: '1 credit',
     basisMedian: 'Median of your successful articles',
     basisFallback: 'Fallback estimate — not enough successful articles yet',
+    costNote: 'Your price = API cost + 20%.',
     onboarding: 'First generation includes a one-time onboarding pass.',
   },
 };

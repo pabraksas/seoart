@@ -16,6 +16,16 @@
  *      нельзя обещать клиенту стоимость готовой статьи. Медиана, а не среднее:
  *      один ретрай с десятикратным числом токенов сдвинул бы «среднюю» цену.
  *
+ * Клиентская цена (`clientCostUsd`) в отчёте берётся из сохранённой колонки
+ * `llm_calls.client_cost_usd`, а не пересчитывается на лету: строка, записанная
+ * воркером с наценкой (`client_cost_usd > 0` или `markup_percent > 0`), стоит
+ * столько, сколько ей записали, — смена `CLIENT_MARKUP_PERCENT` не переписывает
+ * историю. Старые строки до миграции 0008 (обе колонки нулевые) считаются по
+ * запасу `clientCostUsd(real, 20)` — см. `effectiveClientCostUsd`. В SQL для
+ * этого сумма расщепляется на сохранённую часть (`client_cost_usd`) и legacy
+ * часть (`legacy_cost_usd` — себестоимость строк без наценки), и правило
+ * остаётся одним: `clientCostUsdFromParts`.
+ *
  * Доллары прогноза считаются по публичной цене модели из OpenRouter
  * (`./model-prices`, запрос без ключа). Если цены нет — берём медиану
  * `cost_usd` из собственной истории, и это видно в ответе по `priceSource`.
@@ -30,6 +40,8 @@
  * заглушку; сеть — только `loadPriceTable`, и она инъективна. Поэтому тесты
  * не трогают ни базу, ни сеть.
  */
+
+import { clientCostUsd, DEFAULT_CLIENT_MARKUP_PERCENT } from '@seobot/shared';
 
 import type { SqlExecutor } from './billing';
 import {
@@ -97,7 +109,10 @@ export interface UsageTotals {
   readonly promptTokens: number;
   readonly completionTokens: number;
   readonly totalTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: сохранённая `client_cost_usd`, для старых строк — `costUsd` + 20%. */
+  readonly clientCostUsd: number;
   readonly calls: number;
   /** Сколько разных статей затрагивали вызовы в окне. */
   readonly articles: number;
@@ -107,7 +122,10 @@ export interface UsageByStep {
   readonly step: string;
   readonly promptTokens: number;
   readonly completionTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: сохранённая `client_cost_usd`, для старых строк — `costUsd` + 20%. */
+  readonly clientCostUsd: number;
   readonly calls: number;
 }
 
@@ -115,7 +133,10 @@ export interface UsageByModel {
   readonly model: string;
   readonly promptTokens: number;
   readonly completionTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: сохранённая `client_cost_usd`, для старых строк — `costUsd` + 20%. */
+  readonly clientCostUsd: number;
   readonly calls: number;
 }
 
@@ -124,7 +145,10 @@ export interface UsageByDay {
   readonly date: string;
   readonly promptTokens: number;
   readonly completionTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: сохранённая `client_cost_usd`, для старых строк — `costUsd` + 20%. */
+  readonly clientCostUsd: number;
   readonly articles: number;
 }
 
@@ -137,7 +161,10 @@ export interface UsageArticle {
   readonly projectName: string;
   readonly promptTokens: number;
   readonly completionTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: сохранённая `client_cost_usd`, для старых строк — `costUsd` + 20%. */
+  readonly clientCostUsd: number;
   /** ISO-8601 или `null`, если статья ещё не опубликована. */
   readonly publishedAt: string | null;
 }
@@ -156,7 +183,10 @@ export interface EstimatePerArticle {
   readonly promptTokens: number;
   readonly completionTokens: number;
   readonly totalTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: прогнозная `costUsd` + 20% сверху (в прогнозе сохранённых строк нет). */
+  readonly clientCostUsd: number;
   /** Модель, которая даёт больше всего токенов в выборке (обычно `write`). */
   readonly model: string;
 }
@@ -165,13 +195,19 @@ export interface EstimateTotal {
   readonly promptTokens: number;
   readonly completionTokens: number;
   readonly totalTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: прогнозная `costUsd` + 20% сверху (в прогнозе сохранённых строк нет). */
+  readonly clientCostUsd: number;
 }
 
 export interface EstimateOneTime {
   readonly promptTokens: number;
   readonly completionTokens: number;
+  /** Реальная стоимость (себестоимость), для админки. */
   readonly costUsd: number;
+  /** Цена для клиента: прогнозная `costUsd` + 20% сверху (в прогнозе сохранённых строк нет). */
+  readonly clientCostUsd: number;
 }
 
 export interface UsageEstimate {
@@ -357,6 +393,62 @@ export function sumUsd(values: readonly number[]): number {
 }
 
 /**
+ * Клиентская цена ОДНОЙ строки `llm_calls` — правило приоритета сохранённой
+ * колонки, из него живёт весь отчёт:
+ *
+ *  - `client_cost_usd > 0` ИЛИ `markup_percent > 0` — строку записал воркер
+ *    уже с наценкой (у free-модели сумма 0, но наценка записана — этого
+ *    достаточно), берём сохранённое как есть: смена `CLIENT_MARKUP_PERCENT`
+ *    не переписывает историю;
+ *  - обе величины нулевые — строка до появления наценки (до миграции 0008),
+ *    для неё считаем запасом `clientCostUsd(real, 20)`.
+ */
+export function effectiveClientCostUsd(
+  storedUsd: unknown,
+  realUsd: unknown,
+  markupPercent: unknown,
+): number {
+  const stored = normalizeUsd(storedUsd);
+  if (stored > 0 || toTokenCount(markupPercent) > 0) {
+    return stored;
+  }
+  return clientCostUsd(normalizeUsd(realUsd), DEFAULT_CLIENT_MARKUP_PERCENT);
+}
+
+/**
+ * Клиентская цена группы (итоги, шаг, модель, день, статья) по двум суммам:
+ * сохранённая часть плюс фолбэк ×(1 + 20%) по legacy-себестоимости.
+ *
+ * SQL расщепляет сумму группы на `client_cost_usd` (что записал воркер) и
+ * `legacy_cost_usd` (себестоимость старых строк без наценки), поэтому в
+ * смешанной группе фолбэк начисляется только на legacy-часть — иначе новые
+ * строки «съедали» бы вклад старых. Округление одно на группу.
+ */
+export function clientCostUsdFromParts(storedUsd: unknown, legacyUsd: unknown): number {
+  const fallbackMicro = usdToMicro(
+    clientCostUsd(normalizeUsd(legacyUsd), DEFAULT_CLIENT_MARKUP_PERCENT),
+  );
+  return microToUsd(usdToMicro(storedUsd) + fallbackMicro);
+}
+
+/**
+ * Клиентская цена строки-агрегата: если SQL вернул расщепление
+ * (`legacy_cost_usd`), складываем части; в строке, собранной вручную (тесты),
+ * расщепления нет — применяем правило одной строки ко всей группе.
+ */
+function rowClientCostUsd(row: {
+  readonly cost_usd: unknown;
+  readonly client_cost_usd?: unknown;
+  readonly markup_percent?: unknown;
+  readonly legacy_cost_usd?: unknown;
+}): number {
+  if (row.legacy_cost_usd === undefined || row.legacy_cost_usd === null) {
+    return effectiveClientCostUsd(row.client_cost_usd, row.cost_usd, row.markup_percent);
+  }
+  return clientCostUsdFromParts(row.client_cost_usd, row.legacy_cost_usd);
+}
+
+/**
  * Медиана: центральное значение (для чётного числа — среднее двух средних).
  * `null` для пустого набора: «нет данных» и «ноль» — разные ответы, и прогноз
  * на пустой выборке строится по константам, а не по нулям.
@@ -394,6 +486,12 @@ export interface GroupRow {
   readonly prompt_tokens: unknown;
   readonly completion_tokens: unknown;
   readonly cost_usd: unknown;
+  /** Сохранённая сумма `client_cost_usd`; отсутствие поля — строка собрана вручную. */
+  readonly client_cost_usd?: unknown;
+  /** Сумма `markup_percent`; нужна только ручным строкам без расщепления. */
+  readonly markup_percent?: unknown;
+  /** Себестоимость старых строк без наценки: SQL расщепляет сумму группы. */
+  readonly legacy_cost_usd?: unknown;
   readonly calls: unknown;
 }
 
@@ -403,6 +501,10 @@ export interface DayGroupRow {
   readonly prompt_tokens: unknown;
   readonly completion_tokens: unknown;
   readonly cost_usd: unknown;
+  /** См. `GroupRow`: сохранённая клиентская сумма и legacy-часть. */
+  readonly client_cost_usd?: unknown;
+  readonly markup_percent?: unknown;
+  readonly legacy_cost_usd?: unknown;
   readonly calls: unknown;
   readonly articles: unknown;
 }
@@ -412,6 +514,10 @@ export interface TotalsRow {
   readonly prompt_tokens: unknown;
   readonly completion_tokens: unknown;
   readonly cost_usd: unknown;
+  /** См. `GroupRow`: сохранённая клиентская сумма и legacy-часть. */
+  readonly client_cost_usd?: unknown;
+  readonly markup_percent?: unknown;
+  readonly legacy_cost_usd?: unknown;
   readonly calls: unknown;
   readonly articles: unknown;
 }
@@ -426,18 +532,24 @@ export interface ArticleRow {
   readonly prompt_tokens: unknown;
   readonly completion_tokens: unknown;
   readonly cost_usd: unknown;
+  /** См. `GroupRow`: сохранённая клиентская сумма и legacy-часть. */
+  readonly client_cost_usd?: unknown;
+  readonly markup_percent?: unknown;
+  readonly legacy_cost_usd?: unknown;
   readonly published_at: Date | string | null;
 }
 
-/** Итоги: `totalTokens` считаем из слагаемых, а не просим в базе. */
+/** Итоги: `totalTokens` считаем из слагаемых, а не просим в базе; клиентская цена — из сохранённой колонки. */
 export function toTotals(row: TotalsRow | undefined): UsageTotals {
   const promptTokens = toTokenCount(row?.prompt_tokens);
   const completionTokens = toTokenCount(row?.completion_tokens);
+  const costUsd = normalizeUsd(row?.cost_usd);
   return {
     promptTokens,
     completionTokens,
     totalTokens: promptTokens + completionTokens,
-    costUsd: normalizeUsd(row?.cost_usd),
+    costUsd,
+    clientCostUsd: row === undefined ? 0 : rowClientCostUsd(row),
     calls: toTokenCount(row?.calls),
     articles: toTokenCount(row?.articles),
   };
@@ -451,6 +563,7 @@ export function toByStep(rows: readonly GroupRow[]): UsageByStep[] {
       promptTokens: toTokenCount(row.prompt_tokens),
       completionTokens: toTokenCount(row.completion_tokens),
       costUsd: normalizeUsd(row.cost_usd),
+      clientCostUsd: rowClientCostUsd(row),
       calls: toTokenCount(row.calls),
     }))
     .sort(
@@ -471,6 +584,7 @@ export function toByModel(rows: readonly GroupRow[]): UsageByModel[] {
       promptTokens: toTokenCount(row.prompt_tokens),
       completionTokens: toTokenCount(row.completion_tokens),
       costUsd: normalizeUsd(row.cost_usd),
+      clientCostUsd: rowClientCostUsd(row),
       calls: toTokenCount(row.calls),
     }))
     .sort(
@@ -490,9 +604,19 @@ export function toByModel(rows: readonly GroupRow[]): UsageByModel[] {
  * их быть, но SQL правят люди) складываются, дни вне окна отбрасываются.
  */
 export function toByDay(rows: readonly DayGroupRow[], series: readonly string[]): UsageByDay[] {
-  const buckets = new Map<string, { prompt: number; completion: number; micro: number; articles: number }>();
+  const buckets = new Map<
+    string,
+    { prompt: number; completion: number; micro: number; clientMicro: number; legacyMicro: number; articles: number }
+  >();
   for (const key of series) {
-    buckets.set(key, { prompt: 0, completion: 0, micro: 0, articles: 0 });
+    buckets.set(key, {
+      prompt: 0,
+      completion: 0,
+      micro: 0,
+      clientMicro: 0,
+      legacyMicro: 0,
+      articles: 0,
+    });
   }
 
   for (const row of rows) {
@@ -507,6 +631,9 @@ export function toByDay(rows: readonly DayGroupRow[], series: readonly string[])
     bucket.prompt += toTokenCount(row.prompt_tokens);
     bucket.completion += toTokenCount(row.completion_tokens);
     bucket.micro += usdToMicro(row.cost_usd);
+    bucket.clientMicro += usdToMicro(row.client_cost_usd);
+    // Расщепления нет (строка собрана вручную) — вся себестоимость идёт в legacy.
+    bucket.legacyMicro += usdToMicro(row.legacy_cost_usd ?? row.cost_usd);
     bucket.articles += toTokenCount(row.articles);
   }
 
@@ -515,12 +642,16 @@ export function toByDay(rows: readonly DayGroupRow[], series: readonly string[])
     if (bucket === undefined) {
       return [];
     }
+    const fallbackMicro = usdToMicro(
+      clientCostUsd(microToUsd(bucket.legacyMicro), DEFAULT_CLIENT_MARKUP_PERCENT),
+    );
     return [
       {
         date: key,
         promptTokens: bucket.prompt,
         completionTokens: bucket.completion,
         costUsd: microToUsd(bucket.micro),
+        clientCostUsd: microToUsd(bucket.clientMicro + fallbackMicro),
         articles: bucket.articles,
       },
     ];
@@ -547,6 +678,7 @@ export function toUsageArticle(row: ArticleRow): UsageArticle {
     promptTokens: toTokenCount(row.prompt_tokens),
     completionTokens: toTokenCount(row.completion_tokens),
     costUsd: normalizeUsd(row.cost_usd),
+    clientCostUsd: rowClientCostUsd(row),
     publishedAt: isoOrNull(row.published_at),
   };
 }
@@ -615,6 +747,9 @@ export async function fetchUsageReport(
     SELECT coalesce(sum(l.prompt_tokens), 0)::bigint      AS prompt_tokens,
            coalesce(sum(l.completion_tokens), 0)::bigint  AS completion_tokens,
            coalesce(sum(l.cost_usd), 0)::numeric          AS cost_usd,
+           coalesce(sum(l.client_cost_usd), 0)::numeric   AS client_cost_usd,
+           coalesce(sum(CASE WHEN l.client_cost_usd > 0 OR l.markup_percent > 0
+                             THEN 0 ELSE l.cost_usd END), 0)::numeric AS legacy_cost_usd,
            count(*)::int                                  AS calls,
            count(DISTINCT l.article_id)::int              AS articles
       FROM llm_calls l
@@ -629,6 +764,9 @@ export async function fetchUsageReport(
            sum(l.prompt_tokens)::bigint                   AS prompt_tokens,
            sum(l.completion_tokens)::bigint               AS completion_tokens,
            sum(l.cost_usd)::numeric                       AS cost_usd,
+           sum(l.client_cost_usd)::numeric                AS client_cost_usd,
+           sum(CASE WHEN l.client_cost_usd > 0 OR l.markup_percent > 0
+                    THEN 0 ELSE l.cost_usd END)::numeric  AS legacy_cost_usd,
            count(*)::int                                  AS calls
       FROM llm_calls l
      WHERE l.account_id = ${accountId}
@@ -643,6 +781,9 @@ export async function fetchUsageReport(
            sum(l.prompt_tokens)::bigint                   AS prompt_tokens,
            sum(l.completion_tokens)::bigint               AS completion_tokens,
            sum(l.cost_usd)::numeric                       AS cost_usd,
+           sum(l.client_cost_usd)::numeric                AS client_cost_usd,
+           sum(CASE WHEN l.client_cost_usd > 0 OR l.markup_percent > 0
+                    THEN 0 ELSE l.cost_usd END)::numeric  AS legacy_cost_usd,
            count(*)::int                                  AS calls
       FROM llm_calls l
      WHERE l.account_id = ${accountId}
@@ -657,6 +798,9 @@ export async function fetchUsageReport(
            sum(l.prompt_tokens)::bigint                   AS prompt_tokens,
            sum(l.completion_tokens)::bigint               AS completion_tokens,
            sum(l.cost_usd)::numeric                       AS cost_usd,
+           sum(l.client_cost_usd)::numeric                AS client_cost_usd,
+           sum(CASE WHEN l.client_cost_usd > 0 OR l.markup_percent > 0
+                    THEN 0 ELSE l.cost_usd END)::numeric  AS legacy_cost_usd,
            count(DISTINCT l.article_id)::int              AS articles
       FROM llm_calls l
      WHERE l.account_id = ${accountId}
@@ -675,6 +819,9 @@ export async function fetchUsageReport(
            sum(l.prompt_tokens)::bigint                   AS prompt_tokens,
            sum(l.completion_tokens)::bigint               AS completion_tokens,
            sum(l.cost_usd)::numeric                       AS cost_usd,
+           sum(l.client_cost_usd)::numeric                AS client_cost_usd,
+           sum(CASE WHEN l.client_cost_usd > 0 OR l.markup_percent > 0
+                    THEN 0 ELSE l.cost_usd END)::numeric  AS legacy_cost_usd,
            a.published_at
       FROM llm_calls l
       JOIN articles a ON a.id = l.article_id
@@ -812,6 +959,7 @@ export const FALLBACK_ONBOARDING: EstimateOneTime & { readonly model: string } =
   promptTokens: 9000,
   completionTokens: 6000,
   costUsd: 0.00363,
+  clientCostUsd: clientCostUsd(0.00363),
 };
 
 /** Шаги «быстрого» алиаса: по ним в истории ищем модель для онбординга. */
@@ -1038,8 +1186,11 @@ export function buildEstimate(input: EstimateInput): UsageEstimate {
     completionTokens,
     totalTokens: promptTokens + completionTokens,
     costUsd: perArticleCost,
+    clientCostUsd: clientCostUsd(perArticleCost),
     model,
   };
+
+  const totalCostUsd = microToUsd(usdToMicro(perArticle.costUsd) * articles);
 
   return {
     basis,
@@ -1049,7 +1200,8 @@ export function buildEstimate(input: EstimateInput): UsageEstimate {
       promptTokens: perArticle.promptTokens * articles,
       completionTokens: perArticle.completionTokens * articles,
       totalTokens: perArticle.totalTokens * articles,
-      costUsd: microToUsd(usdToMicro(perArticle.costUsd) * articles),
+      costUsd: totalCostUsd,
+      clientCostUsd: clientCostUsd(totalCostUsd),
     },
     oneTimeOnboarding: buildOneTimeOnboarding(input, model),
     priceSource,
@@ -1074,6 +1226,7 @@ function buildOneTimeOnboarding(input: EstimateInput, dominantModelId: string): 
     promptTokens: usage.promptTokens,
     completionTokens: usage.completionTokens,
     costUsd: cost.usd,
+    clientCostUsd: clientCostUsd(cost.usd),
   };
 }
 

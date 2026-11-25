@@ -1,10 +1,15 @@
 /**
- * Биллинг для web: тарифная сетка, checkout и применение webhook-событий к базе.
+ * Биллинг для web: тарифная сетка, денежный бюджет тарифа, checkout и
+ * применение webhook-событий к базе.
  *
  * Разделение ответственности (ADR 0005): правила «что сделать с событием» живут
  * в `@seobot/shared` (`decideBillingAction`), здесь только SQL — чтение планов,
  * upsert подписки, начисление кредитов. Роуты лишь оркестрируют: приняли тело →
  * спросили провайдера → отдали результат.
+ *
+ * Бюджет периода читаем тем же правилом, что и админская сводка
+ * (`loadAdminOverview` в `admin-data`): иначе клиент и оператор увидели бы
+ * разные деньги за одну и ту же генерацию.
  *
  * База — сырой SQL через `db.$client` (как в остальных lib-модулях web).
  * Единственная граница типов — `sqlOf`: наружу отдаём узкий `SqlExecutor`,
@@ -20,10 +25,19 @@ import {
   priceUsdToCents,
   type BillingProvider,
   type BillingWebhookEvent,
+  type BudgetPolicy,
   type SubscriptionStatus,
 } from '@seobot/shared';
 
-import { isUuid, toInt } from './admin-data';
+import {
+  budgetPolicyOf,
+  diffUsdMicro,
+  fromUsdMicro,
+  isUuid,
+  isoOf,
+  toInt,
+  usdMicro,
+} from './admin-data';
 import { publicOrigin } from './public-origin';
 
 /** Сколько движений кредита показывать на странице биллинга. */
@@ -251,6 +265,111 @@ export async function getAccountBilling(
       createdAt: toIso(row.created_at) ?? '',
     })),
   };
+}
+
+// ── Бюджет тарифа на периоде ─────────────────────────────────────────────────
+
+/**
+ * Сколько дней считаем «периодом», когда подписки нет: скользящий месяц,
+ * чтобы страница не показывала нули у клиента, который платит вручную.
+ */
+export const BUDGET_ROLLING_DAYS = 30;
+
+/** Денежный бюджет тарифа глазами клиента. */
+export interface AccountBudget {
+  /** План, из которого бюджет: снимок подписки важнее, без подписки — `accounts.plan_id`. */
+  readonly planId: string | null;
+  readonly planName: string | null;
+  /** Потолок периода, нормализованная строка долларов («49», «48.988»). */
+  readonly budgetUsd: string;
+  /** Сумма `llm_calls.client_cost_usd` с начала периода. */
+  readonly spentUsd: string;
+  /** `budgetUsd − spentUsd`, не ниже нуля: перерасход показан нулём остатка. */
+  readonly remainingUsd: string;
+  /** Бюджет исчерпан: потрачено не меньше потолка (нулевой потолок — не исчерпан). */
+  readonly exhausted: boolean;
+  /** `accounts.budget_policy`: куда уходит аккаунт при исчерпании. */
+  readonly policy: BudgetPolicy;
+  /** Конец периода подписки; `null` — подписки нет, отсчёт скользящий. */
+  readonly periodEnd: string | null;
+}
+
+interface BudgetRow {
+  readonly budget_usd: unknown;
+  readonly spent_usd: unknown;
+  readonly budget_policy: unknown;
+  readonly plan_id: string | null;
+  readonly plan_name: string | null;
+  readonly current_period_end: unknown;
+}
+
+/**
+ * Строка БД → бюджет для страницы.
+ *
+ * Денег тут три, и остатки считаем в микродолларах (см. `usdMicro`), иначе
+ * `49 − 48.988` дало бы двоичный хвост в строке, которую показывает клиент.
+ * «Исчерпан» отдельно от «остаток = 0»: у тарифа без денежного потолка остаток
+ * тоже ноль, но исчерпывать ему нечего — режим при исчерпании не наступает.
+ */
+export function toAccountBudget(row: BudgetRow | undefined): AccountBudget {
+  const budgetMicro = usdMicro(row?.budget_usd);
+  const spentMicro = usdMicro(row?.spent_usd);
+  const periodEnd = row === undefined ? '' : isoOf(row.current_period_end);
+
+  return {
+    planId: row?.plan_id ?? null,
+    planName: row?.plan_name ?? null,
+    budgetUsd: fromUsdMicro(budgetMicro),
+    spentUsd: fromUsdMicro(spentMicro),
+    remainingUsd: diffUsdMicro(row?.budget_usd, row?.spent_usd),
+    exhausted: budgetMicro > 0 && spentMicro >= budgetMicro,
+    policy: budgetPolicyOf(row?.budget_policy),
+    periodEnd: periodEnd === '' ? null : periodEnd,
+  };
+}
+
+/**
+ * Бюджет аккаунта для блока «Бюджет тарифа».
+ *
+ * Запрос совпадает по правилу с админской сводкой (`loadAdminOverview`), чтобы
+ * клиент и оператор видели одни и те же числа: потолок — снимок подписки
+ * (`budget_snapshot`), иначе текущая тарифная сетка, иначе 0; потрачено — сумма
+ * сохранённой клиентской цены с начала периода (`current_period_end − 1 месяц`),
+ * а без действующей подписки за последние {@link BUDGET_ROLLING_DAYS} дней.
+ * Подписку берём одну — самый свежий оплаченный период.
+ */
+export async function loadAccountBudget(
+  sql: SqlExecutor,
+  accountId: string,
+): Promise<AccountBudget> {
+  const rows = await sql<BudgetRow>`
+    SELECT COALESCE(s.budget_snapshot, plan.budget_usd, 0) AS budget_usd,
+           COALESCE((
+             SELECT sum(l.client_cost_usd)
+               FROM llm_calls l
+              WHERE l.account_id = a.id
+                AND l.created_at >= COALESCE(s.current_period_end - interval '1 month',
+                                             now() - make_interval(days => ${BUDGET_ROLLING_DAYS}::int))
+           ), 0) AS spent_usd,
+           a.budget_policy,
+           COALESCE(s.plan_id, a.plan_id) AS plan_id,
+           plan.name AS plan_name,
+           s.current_period_end
+      FROM accounts a
+      LEFT JOIN LATERAL (
+        SELECT s0.plan_id, s0.budget_snapshot, s0.current_period_end
+          FROM subscriptions s0
+         WHERE s0.account_id = a.id
+           AND s0.status IN ('active', 'past_due')
+         ORDER BY s0.current_period_end DESC NULLS LAST, s0.created_at DESC
+         LIMIT 1
+      ) s ON true
+      LEFT JOIN plans plan ON plan.id = COALESCE(s.plan_id, a.plan_id)
+     WHERE a.id = ${accountId}
+     LIMIT 1
+  `;
+
+  return toAccountBudget(rows[0]);
 }
 
 // ── Тело POST /api/billing/checkout ──────────────────────────────────────────

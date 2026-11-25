@@ -16,8 +16,10 @@ import {
   buildEstimate,
   buildUsageReport,
   clampArticles,
+  clientCostUsdFromParts,
   daySeries,
   dominantModel,
+  effectiveClientCostUsd,
   estimateNote,
   fastModelFromRows,
   fetchEstimateSample,
@@ -307,6 +309,7 @@ describe('сборка статистики', () => {
       completionTokens: 40861,
       totalTokens: 59489,
       costUsd: 3.480915,
+      clientCostUsd: 4.177098,
       calls: 38,
       articles: 2,
     });
@@ -354,6 +357,7 @@ describe('сборка статистики', () => {
       promptTokens: 200,
       completionTokens: 400,
       costUsd: 0.000003,
+      clientCostUsd: 0.000004,
       articles: 2,
     });
     expect(days[5]?.costUsd).toBe(0);
@@ -372,6 +376,7 @@ describe('сборка статистики', () => {
       promptTokens: 1000,
       completionTokens: 5000,
       costUsd: 0.5,
+      clientCostUsd: 0.6,
       publishedAt: '2026-11-20T10:00:00.000Z',
     });
     expect(toUsageArticle(articleRow({ published_at: null })).publishedAt).toBeNull();
@@ -557,6 +562,7 @@ describe('buildEstimate: история', () => {
       completionTokens: 21_315,
       totalTokens: 26_565,
       costUsd: 0.07338,
+      clientCostUsd: 0.088056,
     });
   });
 
@@ -566,6 +572,7 @@ describe('buildEstimate: история', () => {
       promptTokens: FALLBACK_ONBOARDING.promptTokens,
       completionTokens: FALLBACK_ONBOARDING.completionTokens,
       costUsd: 0.021,
+      clientCostUsd: 0.0252,
     });
     expect(estimate.total.costUsd).not.toBe(
       estimate.perArticle.costUsd + estimate.oneTimeOnboarding.costUsd,
@@ -613,6 +620,190 @@ describe('buildEstimate: пустая история', () => {
     expect(estimate.total.costUsd).toBe(0.074828);
     // Онбординг идёт по «быстрой» модели истории, а её нет → сильная модель.
     expect(estimate.oneTimeOnboarding.costUsd).toBe(0.006);
+  });
+});
+
+describe('clientCostUsd: клиентская цена = реальная + 20% сверху', () => {
+  it('toTotals: 3.480915 → 4.177098', () => {
+    const totals = toTotals({
+      prompt_tokens: '18628',
+      completion_tokens: '40861',
+      cost_usd: '3.480915',
+      calls: '38',
+      articles: '2',
+    });
+    expect(totals.costUsd).toBe(3.480915);
+    expect(totals.clientCostUsd).toBe(4.177098);
+  });
+
+  it('toTotals: free (0) → 0, наценка от нуля — ноль', () => {
+    const totals = toTotals({
+      prompt_tokens: '100',
+      completion_tokens: '200',
+      cost_usd: '0',
+      calls: '1',
+      articles: '1',
+    });
+    expect(totals.clientCostUsd).toBe(0);
+  });
+
+  it('toByStep: клиентская цена у каждой строки', () => {
+    const steps = toByStep([groupRow('write', '5000', '30000', '2.345025', '5')]);
+    expect(steps[0]?.costUsd).toBe(2.345025);
+    expect(steps[0]?.clientCostUsd).toBe(2.81403);
+  });
+
+  it('toByModel: клиентская цена у каждой строки', () => {
+    const models = toByModel([groupRow('strong/m', '5000', '30000', '2.345025', '5')]);
+    expect(models[0]?.costUsd).toBe(2.345025);
+    expect(models[0]?.clientCostUsd).toBe(2.81403);
+  });
+
+  it('toByDay: 0.000003 → 0.000004 (сетка 6 знаков)', () => {
+    const from = periodStart(NOW, 7);
+    const days = toByDay([dayRow('2026-11-25', '100', '200', '0.000003', '1')], daySeries(from, 7));
+    expect(days[6]?.costUsd).toBe(0.000003);
+    expect(days[6]?.clientCostUsd).toBe(0.000004);
+  });
+
+  it('toUsageArticle: 0.5 → 0.6', () => {
+    const article = toUsageArticle(articleRow());
+    expect(article.costUsd).toBe(0.5);
+    expect(article.clientCostUsd).toBe(0.6);
+  });
+
+  it('buildEstimate: perArticle и total несут clientCostUsd (0.02446 → 0.029352; total ×3 → 0.088056)', () => {
+    const estimate = buildEstimate({ rows: SAMPLE, articles: 3, priceTable: PRICES });
+    expect(estimate.perArticle.costUsd).toBe(0.02446);
+    expect(estimate.perArticle.clientCostUsd).toBe(0.029352);
+    expect(estimate.total.costUsd).toBe(0.07338);
+    expect(estimate.total.clientCostUsd).toBe(0.088056);
+  });
+
+  it('buildEstimate: один article — total.clientCostUsd = clientCostUsd(perArticle.costUsd)', () => {
+    const estimate = buildEstimate({ rows: SAMPLE, articles: 1, priceTable: PRICES });
+    expect(estimate.total.costUsd).toBe(0.02446);
+    expect(estimate.total.clientCostUsd).toBe(0.029352);
+    expect(estimate.perArticle.clientCostUsd).toBe(0.029352);
+  });
+
+  it('buildEstimate: oneTimeOnboarding 0.021 → 0.0252', () => {
+    const estimate = buildEstimate({ rows: SAMPLE, articles: 1, priceTable: PRICES });
+    expect(estimate.oneTimeOnboarding?.costUsd).toBe(0.021);
+    expect(estimate.oneTimeOnboarding?.clientCostUsd).toBe(0.0252);
+  });
+
+  it('buildEstimate: пустая история, :free-модели — клиентская цена 0', () => {
+    const estimate = buildEstimate({ rows: [], articles: 1, priceTable: null });
+    expect(estimate.perArticle.costUsd).toBe(0);
+    expect(estimate.perArticle.clientCostUsd).toBe(0);
+    expect(estimate.total.clientCostUsd).toBe(0);
+    expect(estimate.oneTimeOnboarding?.clientCostUsd).toBe(0);
+  });
+
+  it('FALLBACK_ONBOARDING несёт согласованную clientCostUsd (0.00363 → 0.004356)', () => {
+    expect(FALLBACK_ONBOARDING.costUsd).toBe(0.00363);
+    expect(FALLBACK_ONBOARDING.clientCostUsd).toBe(0.004356);
+  });
+});
+
+describe('clientCostUsd: приоритет сохранённой колонки client_cost_usd', () => {
+  it('effectiveClientCostUsd: сохранённая > 0 — берём её, даже когда ×1.2 дала бы другое', () => {
+    // Строка записана при наценке 30%: сохранено 1.30, а правило ×1.2 дало бы 1.20.
+    expect(effectiveClientCostUsd('1.300000', '1.000000', 30)).toBe(1.3);
+    expect(effectiveClientCostUsd(5, 1, 20)).toBe(5);
+  });
+
+  it('effectiveClientCostUsd: free-строка (хранится 0, наценка записана) — клиентская цена 0', () => {
+    expect(effectiveClientCostUsd('0', '0.000465', 20)).toBe(0);
+    expect(effectiveClientCostUsd('0', '0.000465', '20')).toBe(0);
+  });
+
+  it('effectiveClientCostUsd: старая строка (0 и 0) — фолбэк clientCostUsd(real, 20)', () => {
+    expect(effectiveClientCostUsd('0', '3.480915', '0')).toBe(4.177098);
+    expect(effectiveClientCostUsd(null, undefined, null)).toBe(0);
+  });
+
+  it('clientCostUsdFromParts: сохранённая часть + фолбэк только по legacy-части', () => {
+    // Группа из старой строки на 1.00 и новой на 2.40 (уже с наценкой): итог 3.60,
+    // а не 2.40 (старая не потерялась) и не 4.08 (наценка не начислена дважды).
+    expect(clientCostUsdFromParts('2.400000', '1.000000')).toBe(3.6);
+    expect(clientCostUsdFromParts('0', '0')).toBe(0);
+    expect(clientCostUsdFromParts('1.200000', null)).toBe(1.2);
+  });
+
+  it('toTotals: сохранённая колонка важнее расчёта ×1.2', () => {
+    const totals = toTotals({
+      prompt_tokens: '100',
+      completion_tokens: '200',
+      cost_usd: '1.000000',
+      client_cost_usd: '1.300000',
+      legacy_cost_usd: '0',
+      calls: '1',
+      articles: '1',
+    });
+    expect(totals.costUsd).toBe(1);
+    expect(totals.clientCostUsd).toBe(1.3);
+  });
+
+  it('toTotals: смешанная группа — 2.4 сохранённого + 1.2 фолбэка = 3.6', () => {
+    const totals = toTotals({
+      prompt_tokens: '100',
+      completion_tokens: '200',
+      cost_usd: '3.400000',
+      client_cost_usd: '2.400000',
+      legacy_cost_usd: '1.000000',
+      calls: '3',
+      articles: '1',
+    });
+    expect(totals.costUsd).toBe(3.4);
+    expect(totals.clientCostUsd).toBe(3.6);
+  });
+
+  it('toByStep и toByModel: сохранённая цена строки, без расщепления — фолбэк ×1.2', () => {
+    const steps = toByStep([
+      { ...groupRow('write', '5000', '30000', '1.000000', '5'),
+        client_cost_usd: '1.300000',
+        legacy_cost_usd: '0' },
+    ]);
+    expect(steps[0]?.costUsd).toBe(1);
+    expect(steps[0]?.clientCostUsd).toBe(1.3);
+
+    const models = toByModel([groupRow('strong/m', '5000', '30000', '2.345025', '5')]);
+    expect(models[0]?.clientCostUsd).toBe(2.81403);
+  });
+
+  it('toByDay: сохранённое и legacy складываются по дням, фолбэк — один на день', () => {
+    const from = periodStart(NOW, 7);
+    const rows: DayGroupRow[] = [
+      { ...dayRow('2026-11-25', '100', '200', '1.000000', '1'),
+        client_cost_usd: '2.400000',
+        legacy_cost_usd: '1.000000' },
+    ];
+    const days = toByDay(rows, daySeries(from, 7));
+    expect(days[6]?.costUsd).toBe(1);
+    expect(days[6]?.clientCostUsd).toBe(3.6);
+  });
+
+  it('toUsageArticle: сохранённая цена статьи, для старой строки — фолбэк ×1.2', () => {
+    const stored = toUsageArticle(
+      articleRow({ cost_usd: '1.000000', client_cost_usd: '1.100000', legacy_cost_usd: '0' }),
+    );
+    expect(stored.costUsd).toBe(1);
+    expect(stored.clientCostUsd).toBe(1.1);
+    expect(toUsageArticle(articleRow()).clientCostUsd).toBe(0.6);
+  });
+
+  it('SQL статистики расщепляет деньги: client_cost_usd и legacy_cost_usd во всех пяти запросах', async () => {
+    const { sql, queries } = recorder();
+    await fetchUsageReport(sql, { accountId: ACCOUNT, projectId: null, days: 7, now: NOW });
+
+    expect(queries).toHaveLength(5);
+    for (const query of queries) {
+      expect(query.text).toContain('AS client_cost_usd');
+      expect(query.text).toContain('AS legacy_cost_usd');
+      expect(query.text).toContain('l.client_cost_usd > 0 OR l.markup_percent > 0');
+    }
   });
 });
 
@@ -738,6 +929,7 @@ describe('бесплатные модели в прогнозе', () => {
       promptTokens: FALLBACK_ONBOARDING.promptTokens,
       completionTokens: FALLBACK_ONBOARDING.completionTokens,
       costUsd: 0,
+      clientCostUsd: 0,
     });
   });
 });

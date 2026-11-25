@@ -8,12 +8,15 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { Queue } from 'bullmq';
+import type { DepsOptions } from './deps';
 import type { IdeaCandidate, PipelineDeps, RawCandidate } from '@seobot/agents';
 
 import {
   createTickHandler,
+  NO_BUDGET_RETRY_MS,
   NO_CREDITS_RETRY_MS,
   projectNextRunAt,
+  resolveProjectBudget,
   runScheduledGeneration,
   slotOrigin,
   tickProject,
@@ -22,7 +25,9 @@ import {
 import type { IdeationJobPorts } from './ideation-job';
 import type { ArticleGenerateJobData, ArticleGenerateJobResult } from './queues';
 import type {
+  AccountBudget,
   DueProject,
+  ExpectedArticleCost,
   IdeaInsert,
   IdeationRepository,
   KeywordInsert,
@@ -88,9 +93,33 @@ interface FakeRepoOptions {
   readonly scheduleResult?: ScheduleResult;
   readonly scheduleError?: Error;
   readonly takenSlugs?: string[];
+  /** Бюджет аккаунта; `null` — «аккаунта нет». По умолчанию денег хватает. */
+  readonly budget?: AccountBudget | null;
+  /** Ожидаемая цена статьи (медиана). По умолчанию есть история в 5 статей. */
+  readonly expectedCost?: ExpectedArticleCost;
 }
 
-/** Репозиторий планировщика-шпион: помнит `scheduleArticle` и `shiftNextRun`. */
+/** Бюджет по умолчанию: $49 выдано, $0 потрачено — на статью хватает. */
+function accountBudget(overrides: Partial<AccountBudget> = {}): AccountBudget {
+  return {
+    accountId: 'account-1',
+    budgetUsd: 49,
+    spentUsd: 0,
+    policy: 'free',
+    periodStart: new Date('2026-10-25T00:00:00.000Z'),
+    ...overrides,
+  };
+}
+
+/** Медиана цены статьи по умолчанию: история есть, 0.12 за статью. */
+function expectedCost(overrides: Partial<ExpectedArticleCost> = {}): ExpectedArticleCost {
+  return { accountId: 'account-1', medianClientUsd: 0.12, sampleSize: 5, ...overrides };
+}
+
+/**
+ * Репозиторий планировщика-шпион: помнит `scheduleArticle` и `shiftNextRun`,
+ * а на вопросы о бюджете отвечает числами из опций.
+ */
 function createFakeRepo(options: FakeRepoOptions = {}) {
   const projects = options.projects ?? [dueProject()];
 
@@ -101,6 +130,13 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
   );
   const takenSlugs = vi.fn(async () => options.takenSlugs ?? []);
   const shiftNextRun = vi.fn(async (_projectId: string, _nextRunAt: Date) => undefined);
+  const accountBudgetMock = vi.fn(
+    async (): Promise<AccountBudget | null> =>
+      options.budget === undefined ? accountBudget() : options.budget,
+  );
+  const expectedArticleCost = vi.fn(async (): Promise<ExpectedArticleCost> =>
+    options.expectedCost ?? expectedCost(),
+  );
   const scheduleArticle = vi.fn(async (input: ScheduleArticleInput): Promise<ScheduleResult> => {
     if (options.scheduleError !== undefined) {
       throw options.scheduleError;
@@ -123,6 +159,8 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
     nextPlannedIdea,
     takenSlugs,
     shiftNextRun,
+    accountBudget: accountBudgetMock,
+    expectedArticleCost,
     scheduleArticle,
   } as unknown as SchedulerRepository;
 
@@ -132,6 +170,8 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
     nextPlannedHeadline,
     nextPlannedIdea,
     shiftNextRun,
+    accountBudget: accountBudgetMock,
+    expectedArticleCost,
     scheduleArticle,
   };
 }
@@ -247,9 +287,13 @@ function createFakeIdeation(options: FakeIdeationOptions = {}) {
     markProjectError,
   } as unknown as IdeationRepository;
 
+  const buildDeps = vi.fn(
+    (_language: string, _options: DepsOptions) =>
+      ({ llm: {}, serp: {}, suggest: {} }) as unknown as PipelineDeps,
+  );
   const ports: IdeationJobPorts = {
     repo,
-    buildDeps: () => ({ llm: {}, serp: {}, suggest: {} }) as unknown as PipelineDeps,
+    buildDeps,
     runCrawl,
     collectCandidates,
     generateIdeas,
@@ -257,6 +301,7 @@ function createFakeIdeation(options: FakeIdeationOptions = {}) {
 
   return {
     ports,
+    buildDeps,
     plannedIdeasCount,
     insertIdeationBatch,
     markProjectError,
@@ -457,6 +502,8 @@ describe('тикер: онбординг идей', () => {
       nextPlannedIdea: vi.fn(async () => null),
       takenSlugs: vi.fn(async () => []),
       shiftNextRun: vi.fn(async () => undefined),
+      accountBudget: vi.fn(async () => accountBudget()),
+      expectedArticleCost: vi.fn(async () => expectedCost()),
       scheduleArticle,
     } as unknown as SchedulerRepository;
 
@@ -505,6 +552,8 @@ describe('тикер: устойчивость', () => {
       nextPlannedIdea: vi.fn(async () => plannedIdea()),
       takenSlugs: vi.fn(async () => []),
       shiftNextRun: vi.fn(async () => undefined),
+      accountBudget: vi.fn(async () => accountBudget()),
+      expectedArticleCost: vi.fn(async () => expectedCost()),
       scheduleArticle,
     } as unknown as SchedulerRepository;
 
@@ -538,6 +587,8 @@ describe('тикер: устойчивость', () => {
       nextPlannedIdea: vi.fn(async () => null),
       takenSlugs: vi.fn(async () => []),
       shiftNextRun: vi.fn(async () => undefined),
+      accountBudget: vi.fn(async () => accountBudget()),
+      expectedArticleCost: vi.fn(async () => expectedCost()),
       scheduleArticle: vi.fn(async () => ({ ok: true as const, articleId: 'x' })),
     } as unknown as SchedulerRepository;
 
@@ -751,5 +802,215 @@ describe('planned-headline как тема тика', () => {
     await expect(tickProject(dueProject(), portsA)).rejects.toThrow('boom');
     await expect(tickProject(dueProject(), portsB)).resolves.toBe('scheduled');
     expect(passing.scheduleArticle).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('тикер: денежный бюджет тарифа', () => {
+  it('денег хватает: статья создана, freeOnly в задаче нет', async () => {
+    const { repo, scheduleArticle } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 49, spentUsd: 10 }),
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+
+    const data = add.mock.calls[0]?.[1] as ArticleGenerateJobData;
+    expect(data).not.toHaveProperty('freeOnly');
+    expect(firstCall<ScheduleArticleInput>(scheduleArticle)).toBeTruthy();
+  });
+
+  it('не хватило бюджета, политика free: задача уходит с freeOnly=true', async () => {
+    const { repo } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 10, spentUsd: 9.95, policy: 'free' }),
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+
+    const data = add.mock.calls[0]?.[1] as ArticleGenerateJobData;
+    expect(data).toMatchObject({ articleId: 'article-of-idea-1', freeOnly: true });
+    expect(logs.join('\n')).toContain('пишу бесплатными моделями');
+  });
+
+  it('политика pause: статьи нет, кредита нет, слот сдвинут, исход no_budget', async () => {
+    const { repo, scheduleArticle, shiftNextRun } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 10, spentUsd: 9.95, policy: 'pause' }),
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('no_budget');
+
+    // Ни транзакции со списанием, ни задачи: пауза дешевле «статьи в минус».
+    expect(scheduleArticle).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
+    const retryAt = shiftNextRun.mock.calls[0]?.[1];
+    expect(retryAt instanceof Date).toBe(true);
+    expect((retryAt as Date).getTime() - NOW.getTime()).toBe(NO_BUDGET_RETRY_MS);
+    expect(logs.join('\n')).toContain('статья не создана, кредит не списан');
+  });
+
+  it('pause не трогает очередь идей и онбординг: к модели не идём вовсе', async () => {
+    const { repo, nextPlannedIdea } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 0, spentUsd: 0, policy: 'pause' }),
+    });
+    const { queue } = createFakeQueue();
+    const ideation = createFakeIdeation();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(
+      tickProject(dueProject(), { ...ports, ideation: ideation.ports }),
+    ).resolves.toBe('no_budget');
+
+    expect(nextPlannedIdea).not.toHaveBeenCalled();
+    expect(ideation.plannedIdeasCount).not.toHaveBeenCalled();
+    expect(ideation.runCrawl).not.toHaveBeenCalled();
+  });
+
+  it('нулевой бюджет (тариф Free) с политикой free: статья есть, модели бесплатные', async () => {
+    const { repo } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 0, spentUsd: 0, policy: 'free' }),
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+    expect(add.mock.calls[0]?.[1]).toMatchObject({ freeOnly: true });
+  });
+
+  it('дорогая история съедает остаток: даже политика pause даёт паузу', async () => {
+    const { repo, scheduleArticle } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 10, spentUsd: 9, policy: 'pause' }),
+      expectedCost: expectedCost({ medianClientUsd: 1.5 }),
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('no_budget');
+    expect(scheduleArticle).not.toHaveBeenCalled();
+  });
+
+  it('пауза настраивается: noBudgetRetryMs важнее значения по умолчанию', async () => {
+    const { repo, shiftNextRun } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 5, spentUsd: 5, policy: 'pause' }),
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(
+      tickProject(dueProject(), { ...ports, noBudgetRetryMs: 60_000 }),
+    ).resolves.toBe('no_budget');
+
+    const retryAt = shiftNextRun.mock.calls[0]?.[1];
+    expect((retryAt as Date).getTime() - NOW.getTime()).toBe(60_000);
+    // Пауза по кредиту при этом остаётся своей настройкой.
+    expect(NO_BUDGET_RETRY_MS).toBe(NO_CREDITS_RETRY_MS);
+  });
+
+  it('аккаунта в базе нет: не блокируем клиента, но пишем в errorLog', async () => {
+    const { repo, scheduleArticle } = createFakeRepo({ budget: null });
+    const { queue, add } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+    expect(scheduleArticle).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(logs.join('\n')).toContain('не найден');
+  });
+
+  it('нет истории затрат: ожидаемая цена — запасная оценка, решение по ей', async () => {
+    // Бюджет $0.11, запасная оценка $0.12 → на статью не хватает → free.
+    const { repo } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 0.11, spentUsd: 0, policy: 'free' }),
+      expectedCost: expectedCost({ medianClientUsd: null, sampleSize: 0 }),
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+    expect(add.mock.calls[0]?.[1]).toMatchObject({ freeOnly: true });
+  });
+
+  it('freeOnly доходит до онбординга идей: пустая очередь наполняется бесплатно', async () => {
+    const { repo } = createFakeRepo({
+      idea: null,
+      budget: accountBudget({ budgetUsd: 1, spentUsd: 1, policy: 'free' }),
+    });
+    const { queue, add } = createFakeQueue();
+    const ideation = createFakeIdeation();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(
+      runScheduledGeneration({ ...ports, ideation: ideation.ports }),
+    ).resolves.toBe(1);
+
+    expect(ideation.runCrawl).toHaveBeenCalledTimes(1);
+    expect(ideation.buildDeps.mock.calls[0]?.[1]).toMatchObject({ freeOnly: true });
+    expect(add.mock.calls[0]?.[1]).toMatchObject({ freeOnly: true });
+  });
+
+  it('обычный режим: онбординг получает freeOnly=false, а не undefined', async () => {
+    const { repo } = createFakeRepo({ idea: null });
+    const { queue } = createFakeQueue();
+    const ideation = createFakeIdeation();
+    const { ports } = createPorts(repo, queue);
+
+    await runScheduledGeneration({ ...ports, ideation: ideation.ports });
+
+    expect(ideation.buildDeps.mock.calls[0]?.[1]).toEqual({ freeOnly: false });
+  });
+
+  it('проверка бюджета опережает списание кредита: pause → ни одного scheduleArticle', async () => {
+    const { repo, accountBudget: accountBudgetMock, scheduleArticle } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 1, spentUsd: 1, policy: 'pause' }),
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await tickProject(dueProject(), ports);
+
+    // Порядок вызовов: сначала budget, потом (возможное) списание. Здесь второго нет.
+    expect(accountBudgetMock).toHaveBeenCalledTimes(1);
+    expect(scheduleArticle).not.toHaveBeenCalled();
+  });
+});
+
+describe('resolveProjectBudget: цифры для лога и решения', () => {
+  it('считает остаток и отдаёт решение с политикой аккаунта', async () => {
+    const { repo, expectedArticleCost } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 20, spentUsd: 19.9, policy: 'pause' }),
+      expectedCost: expectedCost({ medianClientUsd: 0.5 }),
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    const budget = await resolveProjectBudget(dueProject(), ports);
+
+    expect(budget).toMatchObject({
+      decision: 'pause',
+      budgetUsd: 20,
+      spentUsd: 19.9,
+      expectedClientUsd: 0.5,
+      policy: 'pause',
+    });
+    expect(expectedArticleCost).toHaveBeenCalledWith('account-1');
+  });
+
+  it('без истории берёт запасную оценку с наценкой из портов', async () => {
+    const { repo } = createFakeRepo({
+      budget: accountBudget({ budgetUsd: 1, spentUsd: 0 }),
+      expectedCost: expectedCost({ medianClientUsd: null, sampleSize: 0 }),
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    const withDefault = await resolveProjectBudget(dueProject(), ports);
+    expect(withDefault.expectedClientUsd).toBe(0.12);
+
+    const markupPorts: SchedulerPorts = { ...ports, markupPercent: 0 };
+    const noMarkup = await resolveProjectBudget(dueProject(), markupPorts);
+    expect(noMarkup.expectedClientUsd).toBe(0.1);
   });
 });

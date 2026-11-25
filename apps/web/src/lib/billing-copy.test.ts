@@ -1,12 +1,15 @@
 /**
  * Тесты `billing-copy.ts`: наборы en/ru совпадают по ключам, строки непустые,
- * `checkoutErrorText` покрывает все коды `/api/billing/checkout`, а текст про
- * ненастроенную оплату называет переменные, которых не хватает.
+ * `checkoutErrorText` покрывает все коды `/api/billing/checkout`, блок бюджета
+ * покрывает enum `budget_policy`, а текст про ненастроенную оплату называет
+ * переменные, которых не хватает.
  */
 
 import { describe, expect, it } from 'vitest';
 
-import { CHECKOUT_HTTP } from './billing';
+import { BUDGET_POLICIES } from '@seobot/shared';
+
+import { BUDGET_ROLLING_DAYS, CHECKOUT_HTTP } from './billing';
 import { checkoutErrorText, getBillingCopy } from './billing-copy';
 
 /** Все строковые пути словаря, включая вложенные (`errors.network`). */
@@ -70,6 +73,55 @@ describe('getBillingCopy', () => {
     expect(Object.keys(copy.statuses).sort()).toEqual(
       ['active', 'canceled', 'incomplete', 'past_due'].sort(),
     );
+  });
+
+  it('блок бюджета: все строки обеих локалей непустые', () => {
+    const keys = [
+      'budgetHeading',
+      'budgetHint',
+      'budgetPlanLabel',
+      'budgetLimitLabel',
+      'budgetSpentLabel',
+      'budgetRemainingLabel',
+      'budgetPeriodLabel',
+      'budgetPeriodRolling',
+      'budgetModeLabel',
+      'budgetNoLimit',
+      'budgetNoLimitHint',
+      'budgetExhausted',
+    ] as const;
+
+    for (const locale of ['en', 'ru'] as const) {
+      const copy = getBillingCopy(locale);
+      for (const key of keys) {
+        expect(copy[key].trim(), `${locale}.${key}`).not.toBe('');
+      }
+    }
+  });
+
+  it('режим при исчерпании покрывает enum budget_policy и отличается от en', () => {
+    for (const locale of ['en', 'ru'] as const) {
+      const copy = getBillingCopy(locale);
+      expect(Object.keys(copy.budgetPolicies).sort()).toEqual([...BUDGET_POLICIES].sort());
+      for (const policy of BUDGET_POLICIES) {
+        expect(copy.budgetPolicies[policy].trim()).not.toBe('');
+      }
+    }
+
+    const en = getBillingCopy('en');
+    const ru = getBillingCopy('ru');
+    expect(ru.budgetHeading).not.toBe(en.budgetHeading);
+    for (const policy of BUDGET_POLICIES) {
+      expect(ru.budgetPolicies[policy]).not.toBe(en.budgetPolicies[policy]);
+    }
+  });
+
+  it('у скользящего окна подставляется число дней', () => {
+    for (const locale of ['en', 'ru'] as const) {
+      const line = getBillingCopy(locale).budgetPeriodRolling;
+      expect(line).toContain('{days}');
+      expect(line.replace('{days}', String(BUDGET_ROLLING_DAYS))).not.toContain('{days}');
+    }
   });
 });
 

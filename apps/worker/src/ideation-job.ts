@@ -40,6 +40,7 @@ import {
   type StepResult,
 } from '@seobot/agents';
 import { AppError, type EnvSource } from '@seobot/shared';
+import type { DepsOptions } from './deps';
 import { describeError } from './errors';
 import type {
   DueProject,
@@ -305,8 +306,12 @@ export function plannedFromSeed(seed: SeededIdea): PlannedIdea {
 /** Зависимости онбординга: репозиторий, провайдеры и две подменяемые точки входа. */
 export interface IdeationJobPorts {
   readonly repo: IdeationRepository;
-  /** Провайдеры по языку проекта: `llm`, `serp`, `suggest` у краулера и генератора общие. */
-  readonly buildDeps: (language: string) => PipelineDeps;
+  /**
+   * Провайдеры по языку проекта: `llm`, `serp`, `suggest` у краулера и
+   * генератора общие. Второй аргумент — режим прогона (`freeOnly`), тот же, что
+   * у генерации статей.
+   */
+  readonly buildDeps: (language: string, options: DepsOptions) => PipelineDeps;
   readonly runCrawl?: (input: CrawlInput, deps: PipelineDeps) => Promise<StepResult<CrawlArtifact>>;
   /** Сбор кандидатов: нужен, чтобы заранее узнать, сколько идей вообще возможно. */
   readonly collectCandidates?: (
@@ -324,6 +329,12 @@ export interface IdeationJobPorts {
   readonly ideaCount?: number;
   /** Потолок страниц обхода; по умолчанию `CRAWL_MAX_PAGES` из шага. */
   readonly maxPages?: number;
+  /**
+   * Писать только бесплатными моделями. Онбординг кредита не списывает, но
+   * деньги у аккаунта такие же: при исчерпанном бюджете и он обязан сидеть на
+   * `FREE_MODEL_*`. Значение приносит планировщик со своим решением бюджета.
+   */
+  readonly freeOnly?: boolean;
 }
 
 /**
@@ -351,11 +362,15 @@ export async function runIdeationForProject(
 
   log(
     `ideation: проект «${project.name}» (${project.siteUrl}) — идей planned ${planned}, ` +
-      'запускаю онбординг: crawl → generateIdeas (кредит не списываю)',
+      `запускаю онбординг: crawl → generateIdeas (кредит не списываю, ` +
+      `модели ${ports.freeOnly === true ? 'бесплатные' : 'обычные'})`,
   );
 
   try {
-    const deps = ports.buildDeps(project.language);
+    // Режим моделей тот же, что у ближайшей статьи этого проекта: онбординг
+    // денег не тратит, но аккаунт у него тот же.
+    const depsOptions: DepsOptions = { freeOnly: ports.freeOnly === true };
+    const deps = ports.buildDeps(project.language, depsOptions);
     const crawl = await (ports.runCrawl ?? crawlStep.run)(
       {
         siteUrl: project.siteUrl,

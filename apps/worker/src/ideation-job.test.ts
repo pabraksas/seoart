@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
+import type { DepsOptions } from './deps';
 import { AppError } from '@seobot/shared';
 import type {
   CrawlArtifact,
@@ -181,9 +182,10 @@ function createIdeation(options: IdeationStubOptions = {}) {
   });
 
   const logs: string[] = [];
+  const buildDeps = vi.fn((_language: string, _options: DepsOptions): PipelineDeps => DEPS_STUB);
   const ports: IdeationJobPorts = {
     repo,
-    buildDeps: () => DEPS_STUB,
+    buildDeps,
     runCrawl,
     collectCandidates,
     generateIdeas,
@@ -195,6 +197,7 @@ function createIdeation(options: IdeationStubOptions = {}) {
   return {
     ports,
     logs,
+    buildDeps,
     plannedIdeasCount,
     existingIdeaTitles,
     existingKeywordPhrases,
@@ -212,8 +215,7 @@ describe('онбординг: запускать или нет', () => {
 
     await runIdeationForProject(project(), stub.ports);
 
-    expect(stub.plannedIdeasCount).toHaveBeenCalledWith('project-1');
-    expect(stub.runCrawl).toHaveBeenCalledTimes(1);
+    expect(stub.plannedIdeasCount).toHaveBeenCalledWith('project-1');    expect(stub.runCrawl).toHaveBeenCalledTimes(1);
     expect(stub.generateIdeas).toHaveBeenCalledTimes(1);
     expect(stub.insertIdeationBatch).toHaveBeenCalledTimes(1);
     expect(stub.logs.join('\n')).toContain('запускаю онбординг');
@@ -476,5 +478,25 @@ describe('plannedFromSeed и IDEATION_IDEAS_COUNT', () => {
     expect(ideationIdeasCount({ IDEATION_IDEAS_COUNT: '' })).toBe(IDEATION_IDEAS_DEFAULT);
     expect(ideationIdeasCount({ IDEATION_IDEAS_COUNT: '25' })).toBe(25);
     expect(() => ideationIdeasCount({ IDEATION_IDEAS_COUNT: 'abc' })).toThrow(AppError);
+  });
+});
+
+describe('онбординг: режим бесплатных моделей', () => {
+  it('freeOnly доходит до провайдеров: идею генерируем бесплатной моделью', async () => {
+    const stub = createIdeation();
+
+    await runIdeationForProject(project(), { ...stub.ports, freeOnly: true });
+
+    expect(stub.buildDeps.mock.calls[0]?.[1]).toEqual({ freeOnly: true });
+    expect(stub.logs.join('\n')).toContain('модели бесплатные');
+  });
+
+  it('без флага провайдеры собираются в обычном режиме', async () => {
+    const stub = createIdeation();
+
+    await runIdeationForProject(project(), stub.ports);
+
+    expect(stub.buildDeps.mock.calls[0]?.[1]).toEqual({ freeOnly: false });
+    expect(stub.logs.join('\n')).toContain('модели обычные');
   });
 });

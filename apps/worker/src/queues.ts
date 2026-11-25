@@ -179,6 +179,13 @@ export interface ArticleGenerateJobData {
   readonly articleId: string;
   readonly projectId: string;
   readonly attempts?: number;
+  /**
+   * Писать только бесплатными моделями (`budget_policy = 'free'` при исчерпанном
+   * денежном бюджете). Планировщик решает это до списания кредита и обязан
+   * донести решение до обработчика: иначе статья уедет платной моделью за счёт
+   * бюджета, которого уже нет.
+   */
+  readonly freeOnly?: boolean;
 }
 
 /** Результат задачи — то же, что вернул обработчик (см. `ArticleGenerateOutcome`). */
@@ -307,6 +314,7 @@ export function createArticleGenerateProcessor(
         projectId: job.data.projectId,
         attempt: job.attemptsMade + 1,
         maxAttempts,
+        freeOnly: job.data.freeOnly === true,
       },
       ports,
     );

@@ -2,6 +2,12 @@
 
 import { useCallback, useState } from 'react';
 
+import {
+  BUDGET_POLICIES,
+  DEFAULT_BUDGET_POLICY,
+  type BudgetPolicy,
+} from '@seobot/shared';
+
 import type { AdminOverview, CreditReasonKey } from '@/lib/admin-data';
 import {
   CREDIT_REASONS,
@@ -28,12 +34,14 @@ interface ApiError {
 }
 
 /**
- * Операторская панель: сводка, таблица аккаунтов, форма выдачи кредитов и два
- * журнала.
+ * Операторская панель: сводка (в том числе реальная стоимость, цена клиенту и
+ * маржа), форма выдачи кредитов, переключатель политики бюджета, таблица
+ * аккаунтов и два журнала.
  *
  * Данные приходят с сервера (страница рендерит их сразу), а после успешной
  * операции и по кнопке «Обновить» перечитываются с `/api/admin/overview` —
- * так таблица показывает реальное сальдо, а не то, что мы сами посчитали.
+ * так таблица показывает реальное сальдо и сохранённую политику, а не то, что
+ * мы сами посчитали.
  */
 export function AdminPanel({ initial, copy, generatedAt }: Props) {
   const [overview, setOverview] = useState<AdminOverview>(initial);
@@ -45,6 +53,13 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /**
+   * Политика в форме политики: `null` — «как в базе», то есть показываем
+   * сохранённую политику выбранного аккаунта. Держим отдельно от `overview`,
+   * чтобы выбор человека не смешивался с прочитанным из базы.
+   */
+  const [policyDraft, setPolicyDraft] = useState<BudgetPolicy | null>(null);
+  const [policySaving, setPolicySaving] = useState(false);
 
   const reload = useCallback(async (): Promise<void> => {
     setRefreshing(true);
@@ -62,6 +77,7 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
       // отправит uuid, которого больше нет.
       if (!data.accounts.some((account) => account.id === accountId)) {
         setAccountId(data.accounts[0]?.id ?? '');
+        setPolicyDraft(null);
       }
     } catch {
       setError(copy.errors.network);
@@ -105,6 +121,60 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
   const canSubmit = isUuid(accountId) && delta.trim() !== '' && !busy;
   const totals = overview.totals;
 
+  /** Показанная политике: выбранное человеком, иначе сохранённая в базе. */
+  const policyValue: BudgetPolicy = policyDraft ?? selected?.budgetPolicy ?? DEFAULT_BUDGET_POLICY;
+  const canSavePolicy = isUuid(accountId) && !policySaving;
+
+  /** Аккаунт меняем в обеих формах разом: неопубликованная политика снимается. */
+  const selectAccount = (value: string): void => {
+    setAccountId(value);
+    setPolicyDraft(null);
+  };
+
+  /**
+   * Смена политики бюджета аккаунта.
+   *
+   * После 200 делаем `reload()`: сводка и сама форма показывают политику и
+   * бюджет из базы, а не то, что мы решили отправить. Так сохранение видно по
+   * данным — если роут не записал строку, поле вернётся к старому значению.
+   */
+  const handlePolicySubmit = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    if (!isUuid(accountId)) {
+      setError(copy.errors.accountId);
+      return;
+    }
+
+    const policy = policyValue;
+    setPolicySaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await fetch('/api/admin/budget-policy', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accountId, policy }),
+      });
+      const body: ApiError & { policy?: string } = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setError(adminErrorText(copy, body.error ?? 'network'));
+        return;
+      }
+      setNotice(
+        fill(copy.policyApplied, {
+          name: overview.accounts.find((account) => account.id === accountId)?.name ?? accountId,
+          policy: copy.policies[policy],
+        }),
+      );
+      setPolicyDraft(null);
+      await reload();
+    } catch {
+      setError(copy.errors.network);
+    } finally {
+      setPolicySaving(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
       <section className="space-y-4">
@@ -127,7 +197,7 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
           </div>
         </div>
 
-        <dl className="grid gap-6 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3 lg:grid-cols-6">
+        <dl className="grid gap-6 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3 lg:grid-cols-4">
           <div className="space-y-1">
             <dt className="text-sm text-neutral-500">{copy.totals.credits}</dt>
             <dd className="text-xl font-semibold text-neutral-900">{totals.credits}</dd>
@@ -146,8 +216,20 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
           </div>
           <div className="space-y-1">
             <dt className="text-sm text-neutral-500">{copy.totals.cost}</dt>
-            <dd className="text-xl font-semibold text-neutral-900">
+            <dd className="text-xl font-semibold tabular-nums text-neutral-900">
               {formatCost(totals.costUsd)}
+            </dd>
+          </div>
+          <div className="space-y-1">
+            <dt className="text-sm text-neutral-500">{copy.totals.clientCost}</dt>
+            <dd className="text-xl font-semibold tabular-nums text-neutral-900">
+              {formatCost(totals.clientCostUsd)}
+            </dd>
+          </div>
+          <div className="space-y-1">
+            <dt className="text-sm text-neutral-500">{copy.totals.margin}</dt>
+            <dd className="text-xl font-semibold tabular-nums text-emerald-700">
+              {formatCost(totals.marginUsd)}
             </dd>
           </div>
           <div className="space-y-1">
@@ -171,7 +253,7 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
             <span className="font-medium text-neutral-800">{copy.accountLabel}</span>
             <select
               value={accountId}
-              onChange={(event) => setAccountId(event.target.value)}
+              onChange={(event) => selectAccount(event.target.value)}
               className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
             >
               <option value="">—</option>
@@ -244,6 +326,73 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
             {notice}
           </div>
         ) : null}
+      </section>
+
+      <section className="space-y-3">
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold text-neutral-800">{copy.policyTitle}</h2>
+          <p className="max-w-2xl text-sm text-neutral-600">{copy.policyHint}</p>
+        </div>
+
+        <form
+          onSubmit={(event) => void handlePolicySubmit(event)}
+          className="grid gap-4 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3"
+        >
+          <label className="space-y-1 text-sm">
+            <span className="font-medium text-neutral-800">{copy.policyAccountLabel}</span>
+            <select
+              value={accountId}
+              onChange={(event) => selectAccount(event.target.value)}
+              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
+            >
+              <option value="">—</option>
+              {overview.accounts.map((account) => (
+                <option key={account.id} value={account.id}>
+                  {account.name} · {copy.policies[account.budgetPolicy]}
+                </option>
+              ))}
+            </select>
+            <span className="block text-xs text-neutral-400">{copy.policyAccountHint}</span>
+          </label>
+
+          <label className="space-y-1 text-sm">
+            <span className="font-medium text-neutral-800">{copy.policyLabel}</span>
+            <select
+              value={policyValue}
+              onChange={(event) => setPolicyDraft(event.target.value as BudgetPolicy)}
+              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
+            >
+              {BUDGET_POLICIES.map((value) => (
+                <option key={value} value={value}>
+                  {copy.policies[value]}
+                </option>
+              ))}
+            </select>
+            <span className="block text-xs text-neutral-400">
+              {fill(copy.policyNow, { policy: copy.policies[selected?.budgetPolicy ?? policyValue] })}
+            </span>
+          </label>
+
+          <div className="flex items-end">
+            <button
+              type="submit"
+              disabled={!canSavePolicy}
+              className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
+            >
+              {policySaving ? copy.policySubmitting : copy.policySubmit}
+            </button>
+          </div>
+
+          {selected === undefined ? null : (
+            <p className="text-xs text-neutral-500 sm:col-span-3">
+              {fill(copy.policyBudget, {
+                budget: formatCost(selected.budgetUsd),
+                spent: formatCost(selected.budgetSpentUsd),
+                left: formatCost(selected.budgetRemainingUsd),
+              })}
+            </p>
+          )}
+        </form>
       </section>
 
       <section className="space-y-3">

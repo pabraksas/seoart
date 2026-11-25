@@ -17,6 +17,7 @@
 
 import type { Db } from '@seobot/db';
 import type { LlmUsage } from '@seobot/agents';
+import type { BudgetPolicy } from '@seobot/shared';
 
 /** Статья, загруженная под генерацию: всё, что нужно контексту пайплайна. */
 export interface ArticleForGeneration {
@@ -75,7 +76,13 @@ export interface PlannedHeadline {
   readonly source: string;
 }
 
-/** Строка журнала обращений к модели (`llm_calls`). */
+/**
+ * Строка журнала обращений к модели (`llm_calls`).
+ *
+ * `clientCostUsd` и `markupPercent` обязательны осознанно: пропущенное значение
+ * колонки получили бы дефолт 0, и по журналу нельзя было бы отличить «писали
+ * бесплатной моделью» от «забыли посчитать цену».
+ */
 export interface LlmCallInsert {
   readonly accountId: string;
   readonly projectId: string;
@@ -83,6 +90,42 @@ export interface LlmCallInsert {
   readonly step: string;
   readonly model: string;
   readonly usage: LlmUsage;
+  /** Клиентская цена вызова (`cost_usd` + наценка): по ней считается бюджет. */
+  readonly clientCostUsd: number;
+  /** Наценка, с которой посчитана `clientCostUsd`; у `:free`-моделей — 0. */
+  readonly markupPercent: number;
+}
+
+/**
+ * Денежный бюджет аккаунта за расчётный период — то, из чего `budgetDecision`
+ * собирает решение «обычные модели / бесплатные / пауза».
+ *
+ * `budgetUsd` берётся из снимка подписки, а не из текущей тарифной сетки:
+ * изменённый бюджет тарифа не должен переписывать уже оплаченный период (тот же
+ * принцип, что у `credits_snapshot`).
+ */
+export interface AccountBudget {
+  readonly accountId: string;
+  /** Выданный бюджет периода: `COALESCE(budget_snapshot, plans.budget_usd, 0)`. */
+  readonly budgetUsd: number;
+  /** Сколько уже потрачено: сумма `llm_calls.client_cost_usd` за период. */
+  readonly spentUsd: number;
+  /** `accounts.budget_policy`: что делать при нехватке. */
+  readonly policy: BudgetPolicy;
+  /** Начало периода: от него считаем `spentUsd`. */
+  readonly periodStart: Date;
+}
+
+/**
+ * Ожидаемая цена одной статьи: медиана клиентской цены по последним успешным
+ * статьям аккаунта. `null` — успешных статей с журналом ещё нет, зовущий код
+ * берёт запасную оценку (`expectedArticleClientUsd`).
+ */
+export interface ExpectedArticleCost {
+  readonly accountId: string;
+  readonly medianClientUsd: number | null;
+  /** Сколько статей реально попало в выборку. */
+  readonly sampleSize: number;
 }
 
 /** Содержимое новой версии статьи (`article_versions`). */
@@ -191,6 +234,20 @@ export interface SchedulerRepository {
   takenSlugs(projectId: string, base: string): Promise<string[]>;
   /** Сдвинуть `next_run_at`, ничего больше не меняя (пропуск тика). */
   shiftNextRun(projectId: string, nextRunAt: Date): Promise<void>;
+  /**
+   * Денежный бюджет аккаунта за расчётный период — из него планировщик решает,
+   * обычными моделями писать статью, бесплатными или не писать вовсе.
+   * `null` — аккаунта в базе нет.
+   */
+  accountBudget(accountId: string): Promise<AccountBudget | null>;
+  /**
+   * Ожидаемая клиентская цена статьи (медиана последних ≤20 успешных статей).
+   * Нужна, чтобы решить о переходе на бесплатные модели *до* списания кредита.
+   */
+  expectedArticleCost(
+    accountId: string,
+    limit?: number,
+  ): Promise<ExpectedArticleCost>;
   /** Кредит + статья + идея + следующий слот + задача — одной транзакцией. */
   scheduleArticle(input: ScheduleArticleInput): Promise<ScheduleResult>;
 }
@@ -251,10 +308,42 @@ const KEYWORD_COLUMNS = ['project_id', 'phrase', 'intent', 'source', 'priority']
 /** Колонки `ideas` для пакетной вставки онбординга. */
 const IDEA_COLUMNS = ['project_id', 'keyword_id', 'title', 'angle', 'priority', 'status'] as const;
 
+/**
+ * Сколько последних успешных статей участвует в прогнозе цены статьи
+ * (`expectedArticleCost`): 20 — несколько недель публикаций на самом
+ * популярном тарифе (30 статей в месяц), старнее этого уже не про текущие модели.
+ */
+export const EXPECTED_COST_SAMPLE_SIZE = 20;
+
 /** Целое из строки/числа: postgres.js отдаёт `int4` числом, `count()` — строкой. */
 function toInt(value: unknown, fallback = 0): number {
   const parsed = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * Число из строки/числа: `numeric` postgres.js отдаёт строкой (иначе потеряли бы
+ * знаки после запятой), `count()` — тоже строкой.
+ *
+ * Пустая строка, `null`, `NaN` и `Infinity` превращаются в `fallback`: в расчёт
+ * бюджета не должно попадать NaN из битого значения колонки.
+ */
+function toNum(value: unknown, fallback = 0): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  const parsed = Number.parseFloat(String(value ?? ''));
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * Политика бюджета из колонки enum.
+ *
+ * Всё, что не `pause`, — `free`: это значение по умолчанию в схеме, и мягкий
+ * режим безопаснее для клиента, если когда-нибудь появится третий вариант.
+ */
+function toBudgetPolicy(value: unknown): BudgetPolicy {
+  return String(value ?? '').trim().toLowerCase() === 'pause' ? 'pause' : 'free';
 }
 
 function toText(value: unknown): string | null {
@@ -416,14 +505,24 @@ export function createRepository(db: Db): Repository {
     `;
   }
 
+  /**
+   * Строка журнала модели.
+   *
+   * `client_cost_usd` и `markup_percent` пишутся всегда — и в обычном режиме, и
+   * на бесплатных моделях (там нули): бюджет тарифа считается именно по
+   * `client_cost_usd`, и строка без этой суммы занизила бы потраченное за
+   * период относительно того, что реально выставили клиенту.
+   */
   async function insertLlmCalls(rows: readonly LlmCallInsert[]): Promise<void> {
     for (const row of rows) {
       await sql`
         INSERT INTO llm_calls
-          (account_id, project_id, article_id, step, model, prompt_tokens, completion_tokens, cost_usd)
+          (account_id, project_id, article_id, step, model,
+           prompt_tokens, completion_tokens, cost_usd, client_cost_usd, markup_percent)
         VALUES
           (${row.accountId}, ${row.projectId}, ${row.articleId}, ${row.step}, ${row.model},
-           ${row.usage.promptTokens}, ${row.usage.completionTokens}, ${row.usage.costUsd})
+           ${row.usage.promptTokens}, ${row.usage.completionTokens}, ${row.usage.costUsd},
+           ${row.clientCostUsd}, ${row.markupPercent})
       `;
     }
   }
@@ -516,6 +615,137 @@ export function createRepository(db: Db): Repository {
       `;
       return true;
     });
+  }
+
+  /**
+   * Денежный бюджет аккаунта за текущий расчётный период.
+   *
+   * Три вещи, которые решаются прямо в запросе, а не в коде:
+   *
+   * 1. **Какая подписка текущая.** Берём одну строку: сначала действующая
+   *    (`active`, а следом `past_due` — платёж просрочен, но период ещё наш),
+   *    среди них — с самым поздним `current_period_end`, дальше по времени
+   *    создания. Иначе две записи в истории (отменённая старая + новая) сложили
+   *    бы бюджеты.
+   * 2. **Откуда считать период.** `current_period_end − 1 месяц` — платёжный
+   *    период подписки; если подписки нет (trial, ручная выдача), отсчитываем
+   *    30 дней назад. Оба варианта — одна точка `period.start_at`, и `spentUsd`,
+   *    и ответ наружу ссылаются на неё.
+   * 3. **Что считать потраченным.** Сумму берём по `client_cost_usd`, а не по
+   *    `cost_usd`: бюджет тарифа — потолок того, что клиенту уже насчитали, а
+   *    бесплатные модели (`:free`) с нулевой клиентской ценой в него не входят.
+   *
+   * Числа отдаём как `::text`: `numeric` иначе прилетел бы строкой в одном месте
+   * и числом в другом, а `toNum` приводит по одному правилу.
+   *
+   * Возвращает `null`, если аккаунта в базе нет: решение по несуществующему
+   * аккаунту принимать некому.
+   */
+  async function accountBudget(accountId: string): Promise<AccountBudget | null> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      WITH current_subscription AS (
+        SELECT s.budget_snapshot, s.plan_id, s.current_period_end
+        FROM subscriptions s
+        WHERE s.account_id = ${accountId}
+        ORDER BY (s.status IN ('active', 'past_due')) DESC,
+                 s.current_period_end DESC NULLS LAST,
+                 s.created_at DESC
+        LIMIT 1
+      ),
+      period AS (
+        SELECT COALESCE(
+          (SELECT cs.current_period_end FROM current_subscription cs) - interval '1 month',
+          now() - interval '30 days'
+        ) AS start_at
+      )
+      SELECT
+        a.id AS account_id,
+        COALESCE(
+          (SELECT cs.budget_snapshot FROM current_subscription cs),
+          p.budget_usd,
+          0
+        )::text AS budget_usd,
+        COALESCE((
+          SELECT SUM(l.client_cost_usd)
+          FROM llm_calls l
+          WHERE l.account_id = a.id
+            AND l.created_at >= period.start_at
+        ), 0)::text AS spent_usd,
+        a.budget_policy::text AS policy,
+        period.start_at AS period_start
+      FROM accounts a
+      CROSS JOIN period
+      LEFT JOIN plans p
+        ON p.id = COALESCE((SELECT cs.plan_id FROM current_subscription cs), a.plan_id)
+      WHERE a.id = ${accountId}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    const periodStart = toDate(row['period_start']) ?? new Date(0);
+    return {
+      accountId: String(row['account_id']),
+      budgetUsd: toNum(row['budget_usd']),
+      spentUsd: toNum(row['spent_usd']),
+      policy: toBudgetPolicy(row['policy']),
+      periodStart,
+    };
+  }
+
+  /**
+   * Ожидаемая клиентская цена одной статьи — медиана по последним ≤20 успешным
+   * статьям аккаунта.
+   *
+   * Почему медиана, а не среднее: одна дорогая статья (длинный `write`, три
+   * ретрая) сдвинула бы среднее вверх, и клиент ушёл бы на бесплатные модели
+   * раньше времени; вниз её сдвигает дешевле, но ровно ноль даёт только
+   * бесплатная история, а она как раз и означает «платить больше не за что».
+   *
+   * Успешная статья — `review` / `ready` / `published`: у `failed` затраты были
+   * реальными, но кредит вернули, и в прогноз цены «обычной статьи» она не
+   * должна попадать. Окно — 20 статей: этого хватает на несколько недель
+   * публикаций и не даёт устаревшим тарифам влиять на сегодняшнее решение.
+   */
+  async function expectedArticleCost(
+    accountId: string,
+    limit = EXPECTED_COST_SAMPLE_SIZE,
+  ): Promise<ExpectedArticleCost> {
+    const safeLimit = Math.max(0, Math.trunc(limit));
+    if (safeLimit === 0) {
+      return { accountId, medianClientUsd: null, sampleSize: 0 };
+    }
+
+    const rows: Array<Record<string, unknown>> = await sql`
+      WITH per_article AS (
+        SELECT
+          l.article_id,
+          SUM(l.client_cost_usd) AS client_cost_usd,
+          MAX(a.created_at) AS article_created_at
+        FROM llm_calls l
+        JOIN articles a ON a.id = l.article_id
+        WHERE l.account_id = ${accountId}
+          AND a.status IN ('review', 'ready', 'published')
+        GROUP BY l.article_id
+        ORDER BY MAX(a.created_at) DESC, l.article_id
+        LIMIT ${safeLimit}
+      )
+      SELECT
+        COUNT(*)::text AS sample_size,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY client_cost_usd)::text AS median
+      FROM per_article
+    `;
+    const row = rows[0];
+    const medianRaw = row?.['median'];
+    const median =
+      medianRaw === null || medianRaw === undefined ? null : toNum(medianRaw, Number.NaN);
+
+    return {
+      accountId,
+      medianClientUsd: median === null || !Number.isFinite(median) ? null : median,
+      sampleSize: toInt(row?.['sample_size'], 0),
+    };
   }
 
   async function dueProjects(at: Date, limit: number): Promise<DueProject[]> {
@@ -923,6 +1153,8 @@ export function createRepository(db: Db): Repository {
     nextPlannedIdea,
     takenSlugs,
     shiftNextRun,
+    accountBudget,
+    expectedArticleCost,
     scheduleArticle,
     plannedIdeasCount,
     existingIdeaTitles,

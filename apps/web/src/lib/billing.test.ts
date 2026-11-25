@@ -5,6 +5,8 @@
  *
  * Что проверяется в первую очередь (правила, а не механика):
  *  - сумма и кредиты берутся из строки плана, а не из тела запроса;
+ *  - потолок бюджета — снимок подписки, а не текущая сетка; трата — клиентская
+ *    цена за период, перерасход не уходит в минус;
  *  - при пустом ключе нет ни запроса к Stripe, ни записи в базу;
  *  - повтор события не начисляет кредиты второй раз;
  *  - отмена не возвращает кредиты и не трогает баланс.
@@ -18,15 +20,18 @@ import type { BillingProvider, BillingWebhookEvent } from '@seobot/shared';
 import {
   applyBillingEvent,
   billingBaseUrl,
+  BUDGET_ROLLING_DAYS,
   CHECKOUT_HTTP,
   formatDateTime,
   getAccountBilling,
   getBillingPlan,
   isFreePlanPrice,
   listBillingPlans,
+  loadAccountBudget,
   parseCheckoutBody,
   sqlOf,
   startCheckout,
+  toAccountBudget,
   toIso,
   toStatus,
   usdLabel,
@@ -274,6 +279,92 @@ describe('getAccountBilling', () => {
 
     expect(billing).toMatchObject({ credits: 0, planId: null, subscription: null });
     expect(billing.transactions).toEqual([]);
+  });
+});
+
+// ── Бюджет тарифа ────────────────────────────────────────────────────────────
+
+const budgetRow = {
+  budget_usd: '60.00',
+  spent_usd: '0.012000',
+  budget_policy: 'pause',
+  plan_id: 'starter',
+  plan_name: 'Starter',
+  current_period_end: new Date('2026-12-05T00:00:00.000Z'),
+};
+
+describe('toAccountBudget', () => {
+  it('потолок, трата и остаток — нормализованные строки, политика и период из строки', () => {
+    expect(toAccountBudget(budgetRow)).toEqual({
+      planId: 'starter',
+      planName: 'Starter',
+      budgetUsd: '60',
+      spentUsd: '0.012',
+      remainingUsd: '59.988',
+      exhausted: false,
+      policy: 'pause',
+      periodEnd: '2026-12-05T00:00:00.000Z',
+    });
+  });
+
+  it('трата равна потолку: остаток ноль и бюджет исчерпан', () => {
+    const spent = toAccountBudget({ ...budgetRow, spent_usd: '60.000000' });
+    expect(spent.remainingUsd).toBe('0');
+    expect(spent.exhausted).toBe(true);
+  });
+
+  it('перерасход не уходит в минус: остаток ноль, исчерпан', () => {
+    const over = toAccountBudget({ ...budgetRow, spent_usd: '61.20' });
+    expect(over.remainingUsd).toBe('0');
+    expect(over.exhausted).toBe(true);
+  });
+
+  it('нулевой потолок — не «исчерпан»: денежного бюджета у тарифа нет', () => {
+    const noLimit = toAccountBudget({ ...budgetRow, budget_usd: '0.00', spent_usd: '0.00' });
+    expect(noLimit).toMatchObject({ budgetUsd: '0', spentUsd: '0', remainingUsd: '0' });
+    expect(noLimit.exhausted).toBe(false);
+  });
+
+  it('пустая строка и незнакомая политика — нули и политика по умолчанию', () => {
+    expect(toAccountBudget(undefined)).toEqual({
+      planId: null,
+      planName: null,
+      budgetUsd: '0',
+      spentUsd: '0',
+      remainingUsd: '0',
+      exhausted: false,
+      policy: 'free',
+      periodEnd: null,
+    });
+    expect(toAccountBudget({ ...budgetRow, budget_policy: 'melt-down' }).policy).toBe('free');
+  });
+});
+
+describe('loadAccountBudget', () => {
+  it('потолок — снимок подписки важнее сетки, трата по клиентской цене за период', async () => {
+    const { calls, sql } = createFakeSql(() => [budgetRow]);
+    const budget = await loadAccountBudget(sql, ACCOUNT_ID);
+
+    const text = calls[0]?.text ?? '';
+    expect(text).toContain('COALESCE(s.budget_snapshot, plan.budget_usd, 0)');
+    expect(text).toContain('sum(l.client_cost_usd)');
+    expect(text).toContain("s.current_period_end - interval '1 month'");
+    expect(text).toContain('make_interval(days =>');
+    expect(text).toContain("s0.status IN ('active', 'past_due')");
+    expect(calls[0]?.values).toEqual([BUDGET_ROLLING_DAYS, ACCOUNT_ID]);
+    expect(budget.budgetUsd).toBe('60');
+    expect(budget.remainingUsd).toBe('59.988');
+  });
+
+  it('без строки аккаунта — нулевой бюджет, а не исключение', async () => {
+    const { sql } = createFakeSql(() => []);
+    expect(await loadAccountBudget(sql, ACCOUNT_ID)).toMatchObject({
+      budgetUsd: '0',
+      spentUsd: '0',
+      remainingUsd: '0',
+      policy: 'free',
+      periodEnd: null,
+    });
   });
 });
 

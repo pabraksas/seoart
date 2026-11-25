@@ -8,9 +8,11 @@ interface Props {
 }
 
 /**
- * Таблица аккаунтов: сальдо, число сайтов и статей, вызовы LLM и их
- * себестоимость. Чистое отображение — состояния нет, данные приходят с сервера
- * или после перезагрузки свода.
+ * Таблица аккаунтов: сальдо, число сайтов и статей, вызовы LLM и три денежные
+ * колонки — сколько модели стоят на самом деле (`cost_usd`), что выставлено
+ * клиенту (`client_cost_usd`) и разница между ними (наш заработок). Чистое
+ * отображение — состояния нет, данные приходят с сервера или после перезагрузки
+ * свода.
  */
 export function AccountsTable({ accounts, copy }: Props) {
   if (accounts.length === 0) {
@@ -43,6 +45,12 @@ export function AccountsTable({ accounts, copy }: Props) {
             <th scope="col" className={headCells}>
               {copy.columns.cost}
             </th>
+            <th scope="col" className={headCells}>
+              {copy.columns.clientCost}
+            </th>
+            <th scope="col" className={headCells}>
+              {copy.columns.margin}
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -51,12 +59,19 @@ export function AccountsTable({ accounts, copy }: Props) {
               <th scope="row" className="px-3 py-2 text-left font-normal">
                 <span className="block font-medium text-neutral-900">{account.name}</span>
                 <span className="block text-xs text-neutral-400">{account.id.slice(0, 8)}</span>
+                <span className="block text-xs text-neutral-400">
+                  {copy.policies[account.budgetPolicy]}
+                </span>
               </th>
               <td className={`${cells} font-medium text-neutral-900`}>{account.credits}</td>
               <td className={cells}>{account.projects}</td>
               <td className={cells}>{account.articles}</td>
               <td className={cells}>{account.llmCalls}</td>
               <td className={cells}>{formatCost(account.costUsd)}</td>
+              <td className={cells}>{formatCost(account.clientCostUsd)}</td>
+              <td className={`${cells} font-medium text-emerald-700`}>
+                {formatCost(account.marginUsd)}
+              </td>
             </tr>
           ))}
         </tbody>

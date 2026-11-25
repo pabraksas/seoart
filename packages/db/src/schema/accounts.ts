@@ -1,7 +1,7 @@
 import { index, integer, pgTable, text, uuid, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { plans } from './billing';
 import { timestamptz, timestamps } from './common';
-import { emailTokenKind, userRole } from './enums';
+import { budgetPolicy, emailTokenKind, userRole } from './enums';
 
 /**
  * Клиент: владелец проектов, кредитов и подписки.
@@ -12,6 +12,13 @@ export const accounts = pgTable('accounts', {
   name: text('name').notNull(),
   planId: text('plan_id').references(() => plans.id, { onDelete: 'set null' }),
   credits: integer('credits').notNull().default(0),
+  /**
+   * Политика при исчерпании денежного бюджета (`plans.budget_usd`):
+   * `free` — дорабатывать на бесплатных моделях, `pause` — не ставить задачи
+   * в очередь. Значение меняет админка; по умолчанию мягкий режим, чтобы
+   * перерасход бюджета не останавливал клиента молча.
+   */
+  budgetPolicy: budgetPolicy('budget_policy').notNull().default('free'),
   trialUsedAt: timestamptz('trial_used_at'),
   /**
    * Персональный реферальный код: 8 символов алфавита `A–Z0–9`

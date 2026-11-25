@@ -7,6 +7,8 @@
  * выведен из `AdminErrorCode`: забыть перевод нового кода = ошибка типов.
  */
 
+import type { BudgetPolicy } from '@seobot/shared';
+
 import type { AdminErrorCode, CreditReasonKey } from './admin-data';
 
 export interface AdminCopy {
@@ -22,7 +24,12 @@ export interface AdminCopy {
     readonly projects: string;
     readonly articles: string;
     readonly llmCalls: string;
+    /** То, что реально списал провайдер (`cost_usd`). */
     readonly cost: string;
+    /** То, что посчитано клиенту (`client_cost_usd`). */
+    readonly clientCost: string;
+    /** Клиентская цена минус реальная: заработок продукта. */
+    readonly margin: string;
   };
 
   readonly accountsTitle: string;
@@ -34,6 +41,8 @@ export interface AdminCopy {
     readonly articles: string;
     readonly llmCalls: string;
     readonly cost: string;
+    readonly clientCost: string;
+    readonly margin: string;
   };
   readonly emptyAccounts: string;
 
@@ -53,6 +62,25 @@ export interface AdminCopy {
   /** Подстановка {name}, {delta}, {balance}. */
   readonly applied: string;
 
+  /**
+   * Политика бюджета аккаунта: что делает воркер, когда денежный лимит
+   * периода (`plans.budget_usd` или снимок подписки) исчерпан.
+   */
+  readonly policyTitle: string;
+  readonly policyHint: string;
+  readonly policyAccountLabel: string;
+  readonly policyAccountHint: string;
+  readonly policyLabel: string;
+  readonly policies: Record<BudgetPolicy, string>;
+  /** Подстановка {policy}. */
+  readonly policyNow: string;
+  /** Подстановка {budget}, {spent}, {left}. */
+  readonly policyBudget: string;
+  readonly policySubmit: string;
+  readonly policySubmitting: string;
+  /** Подстановка {name}, {policy}. */
+  readonly policyApplied: string;
+
   readonly refresh: string;
   readonly refreshing: string;
   readonly updatedLabel: string;
@@ -67,6 +95,8 @@ export interface AdminCopy {
     readonly model: string;
     readonly tokens: string;
     readonly cost: string;
+    /** Сохранённая цена вызова для клиента (`client_cost_usd`). */
+    readonly clientCost: string;
   };
   readonly emptyCalls: string;
 
@@ -95,18 +125,23 @@ const en: AdminCopy = {
     projects: 'Sites',
     articles: 'Articles',
     llmCalls: 'LLM calls',
-    cost: 'LLM cost',
+    cost: 'Real cost',
+    clientCost: 'Billed to clients',
+    margin: 'Margin',
   },
 
   accountsTitle: 'Accounts',
-  accountsHint: 'Credits, sites, articles and the cost of language models per account.',
+  accountsHint:
+    'Credits, sites, articles and three money columns: what models really cost, what we bill the client, and the difference.',
   columns: {
     account: 'Account',
     credits: 'Credits',
     projects: 'Sites',
     articles: 'Articles',
     llmCalls: 'LLM calls',
-    cost: 'Cost',
+    cost: 'Real',
+    clientCost: 'Billed',
+    margin: 'Margin',
   },
   emptyAccounts: 'No accounts yet.',
 
@@ -130,13 +165,29 @@ const en: AdminCopy = {
   submitting: 'Applying…',
   applied: '{name}: {delta} credits applied, balance {balance}.',
 
+  policyTitle: 'Budget policy',
+  policyHint:
+    'What happens when the money budget of the period is spent: keep going on free models, or stop runs until the next period. The choice is saved per account.',
+  policyAccountLabel: 'Account',
+  policyAccountHint: 'Same account as the credits form above, or pick another one.',
+  policyLabel: 'When the budget runs out',
+  policies: {
+    free: 'Free models',
+    pause: 'Pause runs',
+  },
+  policyNow: 'Saved policy: {policy}',
+  policyBudget: 'Budget {budget} · spent {spent} · left {left}',
+  policySubmit: 'Save policy',
+  policySubmitting: 'Saving…',
+  policyApplied: '{name}: budget policy is now “{policy}”.',
+
   refresh: 'Reload',
   refreshing: 'Reloading…',
   updatedLabel: 'Data as of',
 
   costTitle: 'Cost of generation',
   costHint:
-    'What language models cost us across these accounts. Compare with credits issued to see the margin.',
+    'What language models really cost us against what we bill for them; the difference is our margin. The margin is fixed on every call, so history does not move when the markup changes.',
   callsTitle: 'Latest LLM calls',
   callsColumns: {
     when: 'When',
@@ -144,7 +195,8 @@ const en: AdminCopy = {
     step: 'Step',
     model: 'Model',
     tokens: 'Tokens',
-    cost: 'Cost',
+    cost: 'Real',
+    clientCost: 'Billed',
   },
   emptyCalls: 'No LLM calls yet.',
 
@@ -182,18 +234,23 @@ const ru: AdminCopy = {
     projects: 'Сайты',
     articles: 'Статьи',
     llmCalls: 'Вызовы LLM',
-    cost: 'Себестоимость LLM',
+    cost: 'Реально',
+    clientCost: 'Клиенту',
+    margin: 'Разница',
   },
 
   accountsTitle: 'Аккаунты',
-  accountsHint: 'Кредиты, сайты, статьи и стоимость языковых моделей по каждому аккаунту.',
+  accountsHint:
+    'Кредиты, сайты, статьи и три денежные колонки: что модели стоят на самом деле, что выставлено клиенту и разница между ними.',
   columns: {
     account: 'Аккаунт',
     credits: 'Кредиты',
     projects: 'Сайты',
     articles: 'Статьи',
     llmCalls: 'Вызовы LLM',
-    cost: 'Себестоимость',
+    cost: 'Реально',
+    clientCost: 'Клиенту',
+    margin: 'Разница',
   },
   emptyAccounts: 'Аккаунтов пока нет.',
 
@@ -217,13 +274,29 @@ const ru: AdminCopy = {
   submitting: 'Применяю…',
   applied: '{name}: {delta} кредитов, баланс {balance}.',
 
+  policyTitle: 'Политика бюджета',
+  policyHint:
+    'Что делать, когда денежный бюджет периода исчерпан: писать статьи бесплатными моделями или остановить прогоны до нового периода. Выбор сохраняется на аккаунт.',
+  policyAccountLabel: 'Аккаунт',
+  policyAccountHint: 'Тот же аккаунт, что в форме кредитов выше, или любой другой.',
+  policyLabel: 'При исчерпании бюджета',
+  policies: {
+    free: 'Бесплатные модели',
+    pause: 'Пауза прогонов',
+  },
+  policyNow: 'Сохранённая политика: {policy}',
+  policyBudget: 'Бюджет {budget} · потрачено {spent} · осталось {left}',
+  policySubmit: 'Сохранить политику',
+  policySubmitting: 'Сохраняю…',
+  policyApplied: '{name}: политика бюджета — «{policy}».',
+
   refresh: 'Обновить',
   refreshing: 'Обновляю…',
   updatedLabel: 'Данные на',
 
   costTitle: 'Себестоимость генерации',
   costHint:
-    'Сколько стоят языковые модели по этим аккаунтам. Сравните с выданными кредитами — это маржа.',
+    'Сколько языковые модели стоят на самом деле и сколько мы выставляем клиенту; разница — наш заработок. Наценка фиксируется на каждом вызове, поэтому история не переписывается при её смене.',
   callsTitle: 'Последние вызовы LLM',
   callsColumns: {
     when: 'Когда',
@@ -231,7 +304,8 @@ const ru: AdminCopy = {
     step: 'Шаг',
     model: 'Модель',
     tokens: 'Токены',
-    cost: 'Себестоимость',
+    cost: 'Реально',
+    clientCost: 'Клиенту',
   },
   emptyCalls: 'Вызовов LLM пока нет.',
 

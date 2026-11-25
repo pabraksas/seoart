@@ -13,6 +13,12 @@
  *
  * Ни провайдеры, ни база здесь не создаются: всё приходит через `ports`,
  * поэтому оркестацию можно прогнать в тесте с заглушками — без БД, сети и ключей.
+ *
+ * О деньгах здесь два решения. Каждому вызову модели считается клиентская цена
+ * (`cost_usd` + наценка) и пишется в `llm_calls.client_cost_usd` — независимо от
+ * того, включён ли бюджетный режим. И второй: `freeOnly` из задачи («денежный
+ * бюджет исчерпан») уходит и в `buildDeps` (бесплатные модели вместо платных),
+ * и в `modelLabel` (в журнале оказывается та модель, что реально работала).
  */
 
 import {
@@ -25,7 +31,12 @@ import {
   type RunPipelineOptions,
   type StepName,
 } from '@seobot/agents';
-import { AppError } from '@seobot/shared';
+import {
+  AppError,
+  DEFAULT_CLIENT_MARKUP_PERCENT,
+  clientCostForModelUsd,
+  isFreeModel,
+} from '@seobot/shared';
 import {
   isFinalAttempt,
   isTerminalStatus,
@@ -34,6 +45,7 @@ import {
   type ArticleStatus,
   type ProjectMode,
 } from './article-status';
+import type { DepsOptions } from './deps';
 import { describeError } from './errors';
 import { articlePath } from './slug';
 import type { GenerationRepository, VersionInsert } from './repository';
@@ -58,15 +70,29 @@ export interface ArticleGenerateInput {
   readonly attempt?: number;
   /** Сколько попыток всего. Не задан — текущая попытка считается последней. */
   readonly maxAttempts?: number;
+  /**
+   * Писать только бесплатными моделями: денежный бюджет тарифа исчерпан, и
+   * планировщик решил мягким режимом (`budget_policy = 'free'`).
+   */
+  readonly freeOnly?: boolean;
 }
 
 /** Зависимости обработчика. Всё подменяемо — иначе тест потребует базу и ключи. */
 export interface ArticleGeneratePorts {
   readonly repo: GenerationRepository;
-  /** Провайдеры пайплайна под язык проекта. */
-  readonly buildDeps: (language: string) => PipelineDeps;
-  /** Подпись модели для `llm_calls`. */
-  readonly modelLabel: (step: StepName) => string;
+  /**
+   * Провайдеры пайплайна под язык проекта и режим (`freeOnly`): бесплатные
+   * модели вместо платных, когда бюджет исчерпан.
+   */
+  readonly buildDeps: (language: string, options: DepsOptions) => PipelineDeps;
+  /** Подпись модели для `llm_calls` — та, что реально запрошена в этом режиме. */
+  readonly modelLabel: (step: StepName, options: DepsOptions) => string;
+  /**
+   * Наценка к реальной стоимости, процентов сверху (`CLIENT_MARKUP_PERCENT`).
+   * Пишется в каждую строку `llm_calls`, чтобы история не переписывалась при
+   * смене настройки. По умолчанию — `DEFAULT_CLIENT_MARKUP_PERCENT`.
+   */
+  readonly markupPercent?: number;
   readonly runPipeline?: RunPipelineFn;
   readonly now?: () => Date;
   readonly log?: (message: string) => void;
@@ -180,6 +206,12 @@ export async function processArticleGenerate(
     ? Math.max(attempt, Math.trunc(input.maxAttempts ?? attempt))
     : attempt;
 
+  // Режим выбора моделей и наценка известны до первого обращения к модели:
+  // ими помечаются и строки `llm_calls`, и провайдеры пайплайна.
+  const depsOptions: DepsOptions = { freeOnly: input.freeOnly === true };
+  const freeOnly = depsOptions.freeOnly === true;
+  const markupPercent = ports.markupPercent ?? DEFAULT_CLIENT_MARKUP_PERCENT;
+
   const article = await ports.repo.loadArticle(articleId);
   if (article === null) {
     log(`generate ${articleId}: статьи нет (удалена или задача из другой базы) — пропускаю`);
@@ -249,7 +281,7 @@ export async function processArticleGenerate(
       if (event.usage.length === 0) {
         return;
       }
-      const model = ports.modelLabel(event.step);
+      const model = ports.modelLabel(event.step, depsOptions);
       await ports.repo.insertLlmCalls(
         event.usage.map((usage) => ({
           accountId: article.accountId,
@@ -258,13 +290,15 @@ export async function processArticleGenerate(
           step: event.step,
           model,
           usage,
+          clientCostUsd: clientCostForModelUsd(model, usage.costUsd, markupPercent),
+          markupPercent: isFreeModel(model) ? 0 : markupPercent,
         })),
       );
     },
   };
 
   try {
-    const result = await run(context, ports.buildDeps(article.language), hooks);
+    const result = await run(context, ports.buildDeps(article.language, depsOptions), hooks);
     const saved = await ports.repo.insertVersion({
       articleId,
       ...versionContent(articleId, result.artifacts),
@@ -282,7 +316,8 @@ export async function processArticleGenerate(
 
     log(
       `generate ${articleId}: версия ${saved.version}, статус ${nextStatus}, ` +
-        `шаги [${result.executed.join(', ')}], стоимость $${result.costUsd.toFixed(4)}`,
+        `шаги [${result.executed.join(', ')}], стоимость $${result.costUsd.toFixed(4)}` +
+        `${freeOnly ? ' (бесплатные модели: бюджет тарифа исчерпан)' : ''}`,
     );
     return {
       status: 'generated',

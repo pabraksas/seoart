@@ -16,6 +16,7 @@ import {
   type PingJobData,
   type PingJobResult,
 } from './queues';
+import type { DepsOptions } from './deps';
 import type { ArticleGeneratePorts } from './generate';
 import type { GenerationRepository } from './repository';
 
@@ -133,6 +134,39 @@ const failingRun =
     throw new Error(message);
   };
 
+/**
+ * Успешный прогон: артефакты минимальны, но достаточны, чтобы обработчик создал
+ * версию (`meta` + текст) и вернул `generated`.
+ */
+function succeedingRun(): NonNullable<ArticleGeneratePorts['runPipeline']> {
+  return async () => ({
+    artifacts: {
+      'internal-links': {
+        markdown: 'Текст',
+        links: [],
+        sourcesSectionAdded: false,
+      },
+      meta: {
+        headline: 'Заголовок',
+        metaTitle: 'Заголовок',
+        metaDescription: 'Описание',
+        metaKeywords: [],
+        tags: [],
+        slug: 'zagolovok',
+        readingTimeMin: 1,
+        words: 10,
+        html: '<p>Текст</p>',
+      },
+    },
+    executed: ['write'],
+    reused: [],
+    skipped: [],
+    usage: [],
+    costUsd: 0,
+    durationMs: 1,
+  });
+}
+
 describe('очередь генерации статьи', () => {
   it('имя очереди и имя задачи — из общих констант', () => {
     expect(QUEUE_NAMES.articleGenerate).toBe('seobot:article.generate');
@@ -163,6 +197,22 @@ describe('очередь генерации статьи', () => {
     await expect(
       processor(fakeGenerateJob({ articleId: 'a-1', projectId: 'ДРУГОЙ' }, {}), ''),
     ).resolves.toMatchObject({ status: 'skipped', reason: 'project_mismatch' });
+  });
+
+  it('freeOnly из задачи доходит до провайдеров: статья пишется бесплатными моделями', async () => {
+    const buildDeps = vi.fn(
+      (_language: string, _options: DepsOptions): PipelineDeps => ({}) as PipelineDeps,
+    );
+    const processor = createArticleGenerateProcessor({
+      ...fakePorts(succeedingRun(), repoWithArticle()),
+      buildDeps,
+    });
+
+    await expect(
+      processor(fakeGenerateJob({ articleId: 'a-1', projectId: 'p-1', freeOnly: true }, {}), ''),
+    ).resolves.toMatchObject({ status: 'generated' });
+
+    expect(buildDeps.mock.calls[0]?.[1]).toEqual({ freeOnly: true });
   });
 
   it('провал до исчерпания попыток бросает исключение — BullMQ повторит задачу', async () => {

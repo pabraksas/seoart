@@ -68,6 +68,21 @@ export const llmCalls = pgTable(
     costUsd: numeric('cost_usd', { precision: 12, scale: 6 })
       .notNull()
       .default(sql`0`),
+    /**
+     * Цена для клиента за этот вызов: `cost_usd` + наценка сверху
+     * (`clientCostUsd` в `@seobot/shared`). Храним посчитанное, а не выводим
+     * на лету: отчёт по истории не должен меняться, когда в админке поменяют
+     * `CLIENT_MARKUP_PERCENT`. У бесплатных моделей (`:free`) всегда 0.
+     */
+    clientCostUsd: numeric('client_cost_usd', { precision: 12, scale: 6 })
+      .notNull()
+      .default(sql`0`),
+    /**
+     * Наценка в процентах, с которой посчитана `client_cost_usd`. Без неё строку
+     * нельзя пересчитать или объяснить клиенту: 20% от чего — видно только из
+     * снимка. 0 по умолчанию — строки, записанные до появления наценки.
+     */
+    markupPercent: integer('markup_percent').notNull().default(0),
     ...timestamps(),
   },
   (table) => [

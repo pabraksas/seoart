@@ -10,6 +10,8 @@
  * переменной, которую нужно задать.
  */
 
+import type { BudgetPolicy } from '@seobot/shared';
+
 export interface BillingCopy {
   readonly heading: string;
   readonly lead: string;
@@ -28,6 +30,27 @@ export interface BillingCopy {
     readonly canceled: string;
     readonly incomplete: string;
   };
+
+  /**
+   * Бюджет тарифа: денежный потолок периода и что происходит, когда он
+   * кончается (`accounts.budget_policy`).
+   */
+  readonly budgetHeading: string;
+  readonly budgetHint: string;
+  readonly budgetPlanLabel: string;
+  readonly budgetLimitLabel: string;
+  readonly budgetSpentLabel: string;
+  readonly budgetRemainingLabel: string;
+  readonly budgetPeriodLabel: string;
+  /** Подстановка {days}: подписки нет, считаем скользящий месяц. */
+  readonly budgetPeriodRolling: string;
+  readonly budgetModeLabel: string;
+  readonly budgetPolicies: Record<BudgetPolicy, string>;
+  /** Потолок не задан: у тарифа нет денежного бюджета. */
+  readonly budgetNoLimit: string;
+  readonly budgetNoLimitHint: string;
+  /** Бейдж «лимит пройден» рядом с остатком. */
+  readonly budgetExhausted: string;
 
   /** Тарифы. */
   readonly plansHeading: string;
@@ -92,6 +115,25 @@ const en: BillingCopy = {
     incomplete: 'Incomplete',
   },
 
+  budgetHeading: 'Plan budget',
+  budgetHint:
+    'A money cap for the period: what the language models cost you at the billed price. Until it runs out we use the usual models; after that the account switches to free models, or pauses if the strict mode is set.',
+  budgetPlanLabel: 'Plan',
+  budgetLimitLabel: 'Budget for the period',
+  budgetSpentLabel: 'Spent',
+  budgetRemainingLabel: 'Left',
+  budgetPeriodLabel: 'Period ends',
+  budgetPeriodRolling: 'Rolling window: the last {days} days',
+  budgetModeLabel: 'When the budget runs out',
+  budgetPolicies: {
+    free: 'Free models',
+    pause: 'Pause generation',
+  },
+  budgetNoLimit: 'No money cap',
+  budgetNoLimitHint:
+    'This plan has no money budget: the limit appears with a paid plan or when an administrator sets one.',
+  budgetExhausted: 'Budget spent',
+
   plansHeading: 'Plans',
   chooseCta: 'Subscribe',
   currentPlanBadge: 'Current plan',
@@ -152,6 +194,25 @@ const ru: BillingCopy = {
     canceled: 'Отменена',
     incomplete: 'Не завершена',
   },
+
+  budgetHeading: 'Бюджет тарифа',
+  budgetHint:
+    'Денежный потолок на период: сколько языковые модели «стоят» вам по выставленной цене. Пока он не кончился — обычные модели; кончится — бесплатные, а если включён жёсткий режим, генерация встанет до нового периода.',
+  budgetPlanLabel: 'Тариф',
+  budgetLimitLabel: 'Бюджет на период',
+  budgetSpentLabel: 'Потрачено',
+  budgetRemainingLabel: 'Осталось',
+  budgetPeriodLabel: 'Период до',
+  budgetPeriodRolling: 'Скользящий отсчёт: последние {days} дней',
+  budgetModeLabel: 'При исчерпании бюджета',
+  budgetPolicies: {
+    free: 'Бесплатные модели',
+    pause: 'Пауза генерации',
+  },
+  budgetNoLimit: 'Денежного потолка нет',
+  budgetNoLimitHint:
+    'У этого тарифа бюджет не задан: потолок появится с платным тарифом или когда его выставит администратор.',
+  budgetExhausted: 'Бюджет исчерпан',
 
   plansHeading: 'Тарифы',
   chooseCta: 'Подписаться',

@@ -17,6 +17,7 @@ import type {
 } from '@seobot/agents';
 import { AppError } from '@seobot/shared';
 
+import type { DepsOptions } from './deps';
 import { processArticleGenerate, versionContent, type ArticleGeneratePorts } from './generate';
 import type { ArticleForGeneration, GenerationRepository, VersionInsert } from './repository';
 
@@ -134,7 +135,7 @@ function fakeResult(artifacts: PipelineArtifacts): PipelineRunResult {
 const succeedWith = (artifacts: PipelineArtifacts): RunFn => async () => fakeResult(artifacts);
 
 /** Порты обработчика: шпион вместо базы, бегунок вместо сети. */
-function createPorts(article: ArticleForGeneration | null, run: RunFn) {
+function createPorts(article: ArticleForGeneration | null, run: RunFn, extra: Partial<ArticleGeneratePorts> = {}) {
   const { repo, calls } = createFakeRepo(article);
   const logs: string[] = [];
   const ports: ArticleGeneratePorts = {
@@ -145,6 +146,7 @@ function createPorts(article: ArticleForGeneration | null, run: RunFn) {
     now: () => new Date('2026-11-22T10:00:00.000Z'),
     log: (message: string) => logs.push(message),
     errorLog: (message: string) => logs.push(message),
+    ...extra,
   };
   return { ports, calls, logs };
 }
@@ -410,6 +412,147 @@ describe('журнал шагов и обращений к модели', () => 
       model: 'model-for-research',
       usage: { promptTokens: 120, completionTokens: 30, costUsd: 0.0004 },
     });
+  });
+});
+
+describe('клиентская цена в журнале обращений к модели', () => {
+  /** Прогон с одним шагом, у которого известная стоимость ответа модели. */
+  function runWithUsage(costUsd: number): RunFn {
+    return async (_context, _deps, hooks) => {
+      await hooks?.onStepFinish?.({
+        step: 'write',
+        status: 'succeeded',
+        durationMs: 100,
+        usage: [{ promptTokens: 1000, completionTokens: 250, costUsd }],
+      });
+      return fakeResult(fakeArtifacts());
+    };
+  }
+
+  function llmCallRows(calls: readonly RepoCall[]): Array<Record<string, unknown>> {
+    return (argOf(calls, 'insertLlmCalls') ?? []) as Array<Record<string, unknown>>;
+  }
+
+  it('платная модель: цена клиента = реальная + наценка, наценка подписана', async () => {
+    const { ports, calls } = createPorts(fakeArticle(), runWithUsage(0.0004), {
+      markupPercent: 20,
+    });
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(llmCallRows(calls)[0]).toMatchObject({
+      model: 'model-for-write',
+      usage: { promptTokens: 1000, completionTokens: 250, costUsd: 0.0004 },
+      clientCostUsd: 0.00048,
+      markupPercent: 20,
+    });
+  });
+
+  it('наценка берётся из портов: 0 процентов — цена равна себестоимости', async () => {
+    const { ports, calls } = createPorts(fakeArticle(), runWithUsage(0.5), {
+      markupPercent: 0,
+    });
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(llmCallRows(calls)[0]).toMatchObject({ clientCostUsd: 0.5, markupPercent: 0 });
+  });
+
+  it('наценка по умолчанию — 20%, когда порты её не задали', async () => {
+    const { ports, calls } = createPorts(fakeArticle(), runWithUsage(1));
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(llmCallRows(calls)[0]).toMatchObject({ clientCostUsd: 1.2, markupPercent: 20 });
+  });
+
+  it('бесплатная модель: обе суммы нули, и наценка тоже 0', async () => {
+    const { ports, calls } = createPorts(fakeArticle(), runWithUsage(0), {
+      modelLabel: () => 'baidu/ernie-5.5-flash-preview:free',
+      markupPercent: 20,
+    });
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(llmCallRows(calls)[0]).toMatchObject({
+      model: 'baidu/ernie-5.5-flash-preview:free',
+      clientCostUsd: 0,
+      markupPercent: 0,
+    });
+  });
+
+  it('историческая сумма у :free-модели не превращается в долг клиента', async () => {
+    // Провайдер вернул ненулевую стоимость для бесплатной модели — цена всё равно 0.
+    const { ports, calls } = createPorts(fakeArticle(), runWithUsage(3.48), {
+      modelLabel: () => 'particle-ai/particle-1:free',
+    });
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(llmCallRows(calls)[0]).toMatchObject({ clientCostUsd: 0, markupPercent: 0 });
+  });
+
+  it('этап без usage не создаёт строк журнала', async () => {
+    const run: RunFn = async (_context, _deps, hooks) => {
+      await hooks?.onStepFinish?.({ step: 'crawl', status: 'succeeded', durationMs: 10, usage: [] });
+      return fakeResult(fakeArtifacts());
+    };
+    const { ports, calls } = createPorts(fakeArticle(), run);
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(calls.some((call) => call.method === 'insertLlmCalls')).toBe(false);
+  });
+});
+
+describe('freeOnly: режим бесплатных моделей из задачи', () => {
+  it('провайдеры и подпись модели получают freeOnly из входных данных', async () => {
+    const buildDeps = vi.fn(
+      (_language: string, _options: DepsOptions): PipelineDeps => ({}) as PipelineDeps,
+    );
+    const modelLabel = vi.fn(
+      (step: StepName, options: DepsOptions): string =>
+        options.freeOnly ? 'baidu/ernie-5.5-flash-preview:free' : `paid-${step}`,
+    );
+    // Шаг с usage: только тогда обработчик зовёт `modelLabel` и пишет журнал.
+    const run: RunFn = async (_context, _deps, hooks) => {
+      await hooks?.onStepFinish?.({
+        step: 'write',
+        status: 'succeeded',
+        durationMs: 10,
+        usage: [{ promptTokens: 10, completionTokens: 5, costUsd: 0.001 }],
+      });
+      return fakeResult(fakeArtifacts());
+    };
+    const { ports, calls } = createPorts(fakeArticle(), run, { buildDeps, modelLabel });
+
+    await processArticleGenerate({ articleId: 'article-1', freeOnly: true }, ports);
+
+    expect(buildDeps.mock.calls[0]?.[1]).toEqual({ freeOnly: true });
+    expect(modelLabel.mock.calls[0]?.[1]).toEqual({ freeOnly: true });
+    const rows = (argOf(calls, 'insertLlmCalls') ?? []) as Array<Record<string, unknown>>;
+    expect(rows[0]?.['model']).toBe('baidu/ernie-5.5-flash-preview:free');
+    // Бесплатная модель: ни клиентской цены, ни наценки в журнале.
+    expect(rows[0]).toMatchObject({ clientCostUsd: 0, markupPercent: 0 });
+  });
+
+  it('без флага режим обычный: freeOnly=false уходит в провайдеры явно', async () => {
+    const buildDeps = vi.fn(
+      (_language: string, _options: DepsOptions): PipelineDeps => ({}) as PipelineDeps,
+    );
+    const { ports } = createPorts(fakeArticle(), succeedWith(fakeArtifacts()), { buildDeps });
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(buildDeps.mock.calls[0]?.[1]).toEqual({ freeOnly: false });
+  });
+
+  it('в логе видно, что статья написана бесплатными моделями', async () => {
+    const { ports, logs } = createPorts(fakeArticle(), succeedWith(fakeArtifacts()));
+
+    await processArticleGenerate({ articleId: 'article-1', freeOnly: true }, ports);
+
+    expect(logs.join('\n')).toContain('бесплатные модели');
   });
 });
 

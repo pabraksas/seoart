@@ -11,12 +11,14 @@ export interface EstimateCopy {
   basisMedian: string;
   basisFallback: string;
   onboarding: string;
+  /** Пояснение: цена для клиента = стоимость API + 20%. */
+  costNote: string;
 }
 
 interface EstimateData {
   basis: string;
-  perArticle: { totalTokens: number; costUsd: number };
-  oneTimeOnboarding?: { costUsd?: number } | null;
+  perArticle: { totalTokens: number; costUsd: number; clientCostUsd: number };
+  oneTimeOnboarding?: { costUsd?: number; clientCostUsd?: number } | null;
 }
 
 /** `basis` из API: «median» — по успешным статьям, иначе — запасная оценка. */
@@ -63,8 +65,9 @@ export function EstimateBlock({ projectId, copy }: { projectId: string; copy: Es
   return (
     <div className="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
       <p className="text-sm font-medium text-neutral-900">
-        {copy.title}: ≈ {formatTokens(estimate.perArticle.totalTokens)} {copy.tokensWord} · ≈ {formatCostUsd(estimate.perArticle.costUsd)} · {copy.credits}
+        {copy.title}: ≈ {formatTokens(estimate.perArticle.totalTokens)} {copy.tokensWord} · ≈ {formatCostUsd(estimate.perArticle.clientCostUsd)} · {copy.credits}
       </p>
+      <p className="mt-1 text-xs text-neutral-500">{copy.costNote}</p>
       <p className="mt-1 text-xs text-neutral-500">
         {fallback ? copy.basisFallback : copy.basisMedian}
       </p>

@@ -11,9 +11,10 @@ const REASON_TONE: Record<CreditReasonKey, string> = {
 };
 
 /**
- * Последние вызовы LLM: модель, шаг пайплайна, токены и себестоимость.
- * Шаг бывает `null` — вызов вне пайплайна (например профиль бренда), тогда
- * показываем прочерк.
+ * Последние вызовы LLM: модель, шаг пайплайна, токены, реальная стоимость и
+ * цена, выставленная клиенту (сохранённая `client_cost_usd` с наценкой
+ * `markup_percent`). Шаг бывает `null` — вызов вне пайплайна (например профиль
+ * бренда), тогда показываем прочерк.
  */
 export function LlmCallsTable({ calls, copy }: { calls: readonly LlmCallView[]; copy: AdminCopy }) {
   if (calls.length === 0) {
@@ -43,6 +44,9 @@ export function LlmCallsTable({ calls, copy }: { calls: readonly LlmCallView[]; 
             <th scope="col" className="px-3 py-2 text-right font-medium">
               {copy.callsColumns.cost}
             </th>
+            <th scope="col" className="px-3 py-2 text-right font-medium">
+              {copy.callsColumns.clientCost}
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -59,6 +63,12 @@ export function LlmCallsTable({ calls, copy }: { calls: readonly LlmCallView[]; 
               </td>
               <td className="px-3 py-2 text-right tabular-nums text-neutral-900">
                 {formatCost(call.costUsd)}
+              </td>
+              <td className="px-3 py-2 text-right tabular-nums text-neutral-900">
+                {formatCost(call.clientCostUsd)}
+                {call.markupPercent === 0 ? null : (
+                  <span className="ml-1 text-xs text-neutral-400">+{call.markupPercent}%</span>
+                )}
               </td>
             </tr>
           ))}

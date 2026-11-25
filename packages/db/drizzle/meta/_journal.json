@@ -57,6 +57,13 @@
       "when": 1795533745208,
       "tag": "0007_tiny_pet_avengers",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1795622294257,
+      "tag": "0008_organic_pretty_boy",
+      "breakpoints": true
     }
   ]
 }

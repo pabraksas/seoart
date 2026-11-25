@@ -8,6 +8,8 @@
 
 import { z } from 'zod';
 
+import { DEFAULT_CLIENT_MARKUP_PERCENT, isFreeModel } from './client-pricing';
+
 type EnvIssue = z.ZodError['issues'][number];
 
 /**
@@ -120,6 +122,48 @@ const envSchema = z.object({
     z
       .array(z.string().min(1))
       .default(['recursive/flint-v1.0:free', 'nvidia/nemotron-3.5-super-vl:free']),
+  ),
+
+  // --- Биллинг: наценка и переход на бесплатные модели ---
+  /**
+   * Наценка к реальной стоимости LLM, процентов **сверху**: 20 — это
+   * real $1 → client $1.20 (правило — `clientCostUsd` в `@seobot/shared`).
+   * Целое 0..100: 0 — работаем по себестоимости, 100 — не дороже двойной
+   * себестоимости. Значение фиксируется на каждой строке `llm_calls`
+   * (`markup_percent`), поэтому правка переменной не переписывает историю.
+   */
+  CLIENT_MARKUP_PERCENT: z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ error: 'ожидалось целое число процентов, например 20' })
+      .int({ error: 'ожидалось целое число процентов, например 20' })
+      .min(0, { error: 'наценка не может быть отрицательной' })
+      .max(100, { error: 'наценка не может быть больше 100 процентов' })
+      .default(DEFAULT_CLIENT_MARKUP_PERCENT),
+  ),
+  /**
+   * Бесплатная модель для «сильных» шагов: на неё уходит прогон, когда денежный
+   * бюджет тарифа исчерпан (`accounts.budget_policy = 'free'`). Значение —
+   * публичный id OpenRouter с суффиксом `:free`, секретом не является и лежит
+   * в `.env.example` открыто. Суффикс проверяется: платная модель под именем
+   * «бесплатной» означала бы молчаливый расход бюджета после его исчерпания.
+   */
+  FREE_MODEL_STRONG: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .min(1)
+      .refine(isFreeModel, { error: 'ожидался id бесплатной модели с суффиксом :free' })
+      .default('baidu/ernie-5.5-flash-preview:free'),
+  ),
+  /** Бесплатная модель для «дешёвых» шагов при исчерпанном бюджете. */
+  FREE_MODEL_FAST: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .min(1)
+      .refine(isFreeModel, { error: 'ожидался id бесплатной модели с суффиксом :free' })
+      .default('particle-ai/particle-1:free'),
   ),
 
   // --- Генерация изображений (обложки) ---
