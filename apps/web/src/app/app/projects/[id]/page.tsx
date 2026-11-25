@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 
 import { getDb } from '@seobot/db';
+import { EstimateBlock } from '@/components/usage/estimate-block';
 import { getDictionary } from '@/lib/i18n';
 import { requireActor } from '@/lib/session';
 import {
@@ -203,6 +204,8 @@ export default async function ProjectPage({
         </button>
         <p className="mt-2 max-w-2xl text-sm text-neutral-500">{copy.generateHint}</p>
       </form>
+
+      <EstimateBlock projectId={project.id} copy={dictionary.estimate} />
 
       <section className="space-y-4">
         <h2 className="text-xl font-semibold tracking-tight">{copy.ideasHeading}</h2>

@@ -120,9 +120,15 @@ export default async function AppPage({
           {dictionary.auth.keys.heading}
         </Link>
 
-        <Link href="/admin" className="text-sm text-neutral-500 underline">
-          {dictionary.auth.app.adminLabel}
+        <Link href="/app/usage" className="text-sm text-neutral-500 underline">
+          {dictionary.auth.app.statisticsLabel}
         </Link>
+
+        {actor.user.role === 'admin' ? (
+          <Link href="/admin" className="text-sm text-neutral-500 underline">
+            {dictionary.auth.app.adminLabel}
+          </Link>
+        ) : null}
       </div>
     </div>
   );

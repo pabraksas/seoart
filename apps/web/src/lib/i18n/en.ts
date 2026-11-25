@@ -596,6 +596,7 @@ export const en = {
       creditsLabel: 'Credits',
       roleLabel: 'Role',
       adminLabel: 'Admin area',
+      statisticsLabel: 'Statistics',
       adminDenied: 'Your role does not open the admin area.',
     },
 
@@ -769,6 +770,75 @@ export const en = {
       external_service_error: 'Our email provider did not answer. Try again shortly.',
       internal_error: 'Something broke on our side. Try again shortly.',
     } satisfies Record<AppErrorCode, string>,
+  },
+
+  /**
+   * Раздел «Statistics» в кабинете: прошлые прогоны по дням, шагам и моделям.
+   * Числа текстами не подставляем: значения приходят из /api/usage, подписи —
+   * из этого словаря.
+   */
+  usage: {
+    heading: 'Statistics',
+    lead: 'Past runs: tokens, cost and articles for the selected period and project.',
+    periodLabel: 'Period',
+    periods: {
+      '7': '7 days',
+      '30': '30 days',
+      '90': '90 days',
+    },
+    projectLabel: 'Project',
+    projectAll: 'All projects',
+    kpi: {
+      totalTokens: 'Total tokens',
+      promptTokens: 'Prompt tokens',
+      completionTokens: 'Completion tokens',
+      cost: 'Cost',
+      articles: 'Articles',
+      averagePerArticle: 'Avg. tokens per article',
+    },
+    byDay: {
+      heading: 'By day',
+      tokens: 'Tokens',
+      cost: 'Cost',
+    },
+    byStep: {
+      heading: 'By pipeline step',
+      step: 'Step',
+      promptTokens: 'Prompt tokens',
+      completionTokens: 'Completion tokens',
+      cost: 'Cost',
+      calls: 'Calls',
+      empty: 'No LLM calls in this period yet.',
+    },
+    byModel: {
+      heading: 'By model',
+      model: 'Model',
+      promptTokens: 'Prompt tokens',
+      completionTokens: 'Completion tokens',
+      cost: 'Cost',
+      calls: 'Calls',
+      empty: 'No LLM calls in this period yet.',
+    },
+    articles: {
+      heading: 'Articles',
+      title: 'Title',
+      project: 'Project',
+      tokens: 'Tokens',
+      cost: 'Cost',
+      date: 'Date',
+      empty: 'No finished articles in this period yet.',
+    },
+    empty: 'Nothing to count yet: the agent has not finished a run in this period.',
+  },
+
+  /** Прогноз рядом с кнопкой «Generate now» на странице проекта. */
+  estimate: {
+    title: 'Forecast',
+    tokensWord: 'tokens',
+    credits: '1 credit',
+    basisMedian: 'Median of your successful articles',
+    basisFallback: 'Fallback estimate — not enough successful articles yet',
+    onboarding: 'First generation includes a one-time onboarding pass.',
   },
 };
 
