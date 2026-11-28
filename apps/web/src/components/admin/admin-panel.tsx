@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import {
   BUDGET_POLICIES,
@@ -8,7 +8,13 @@ import {
   type BudgetPolicy,
 } from '@seobot/shared';
 
-import type { AdminOverview, CreditReasonKey } from '@/lib/admin-data';
+import type {
+  AdminOverview,
+  BillingTxView,
+  CreditReasonKey,
+  LicenseView,
+  PlanAdminView,
+} from '@/lib/admin-data';
 import {
   CREDIT_REASONS,
   formatCost,
@@ -19,7 +25,10 @@ import {
 import { adminErrorText, fill, type AdminCopy } from '@/lib/admin-copy';
 
 import { AccountsTable } from './accounts-table';
+import { LicensesSection } from './licenses-section';
+import { PlansSection } from './plans-section';
 import { CreditTxTable, LlmCallsTable } from './recent-flows';
+import { TransactionsSection } from './transactions-section';
 
 interface Props {
   readonly initial: AdminOverview;
@@ -60,6 +69,75 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
    */
   const [policyDraft, setPolicyDraft] = useState<BudgetPolicy | null>(null);
   const [policySaving, setPolicySaving] = useState(false);
+  /**
+   * Тарифы, лицензии и транзакции: страница отдаёт только сводку, эти три списка
+   * приходят с `GET /api/admin/plans`, `/api/admin/licenses` и
+   * `/api/admin/transactions` после гидратации.
+   */
+  const [plans, setPlans] = useState<PlanAdminView[]>([]);
+  const [licenses, setLicenses] = useState<LicenseView[]>([]);
+  const [transactions, setTransactions] = useState<BillingTxView[]>([]);
+
+  /** Тарифы: перечитать список (он нужен и форме лицензии). */
+  const reloadPlans = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch('/api/admin/plans', { cache: 'no-store' });
+      if (!response.ok) {
+        const body: ApiError = await response.json().catch(() => ({}));
+        setError(adminErrorText(copy, body.error ?? 'network'));
+        return;
+      }
+      const data = (await response.json()) as { plans?: PlanAdminView[] };
+      setPlans(data.plans ?? []);
+    } catch {
+      setError(copy.errors.network);
+    }
+  }, [copy]);
+
+  /** Лицензии: перечитать список после выдачи или переноса даты. */
+  const reloadLicenses = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch('/api/admin/licenses', { cache: 'no-store' });
+      if (!response.ok) {
+        const body: ApiError = await response.json().catch(() => ({}));
+        setError(adminErrorText(copy, body.error ?? 'network'));
+        return;
+      }
+      const data = (await response.json()) as { licenses?: LicenseView[] };
+      setLicenses(data.licenses ?? []);
+    } catch {
+      setError(copy.errors.network);
+    }
+  }, [copy]);
+
+  /**
+   * Транзакции: перечитать очередь и историю после создания заявки,
+   * подтверждения или отказа.
+   *
+   * Отдельный список, а не часть сводки: у сводки своя роль (аккаунты и
+   * журналы), а заявки живут своей страницей данных и перечитываются вместе с
+   * балансами — иначе «выдано +10» и число в таблице аккаунтов могут расходиться.
+   */
+  const reloadTransactions = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch('/api/admin/transactions', { cache: 'no-store' });
+      if (!response.ok) {
+        const body: ApiError = await response.json().catch(() => ({}));
+        setError(adminErrorText(copy, body.error ?? 'network'));
+        return;
+      }
+      const data = (await response.json()) as { transactions?: BillingTxView[] };
+      setTransactions(data.transactions ?? []);
+    } catch {
+      setError(copy.errors.network);
+    }
+  }, [copy]);
+
+  useEffect(() => {
+    void reloadPlans();
+    void reloadLicenses();
+    void reloadTransactions();
+  }, [reloadPlans, reloadLicenses, reloadTransactions]);
 
   const reload = useCallback(async (): Promise<void> => {
     setRefreshing(true);
@@ -79,12 +157,16 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
         setAccountId(data.accounts[0]?.id ?? '');
         setPolicyDraft(null);
       }
+      // Тарифы, лицензии и заявки обновляются тем же нажатием «Обновить»: после
+      // выдачи лицензии или подтверждения заявки список подписок, очередь заявок
+      // и сальдо аккаунта должны сойтись вместе.
+      await Promise.all([reloadPlans(), reloadLicenses(), reloadTransactions()]);
     } catch {
       setError(copy.errors.network);
     } finally {
       setRefreshing(false);
     }
-  }, [accountId, copy]);
+  }, [accountId, copy, reloadLicenses, reloadPlans, reloadTransactions]);
 
   const handleSubmit = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -393,6 +475,44 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
             </p>
           )}
         </form>
+      </section>
+
+      <section className="space-y-3">
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold text-neutral-800">{copy.plansTitle}</h2>
+          <p className="max-w-2xl text-sm text-neutral-600">{copy.plansHint}</p>
+        </div>
+        <PlansSection plans={plans} copy={copy} onSaved={() => void reloadPlans()} />
+      </section>
+
+      <section className="space-y-3">
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold text-neutral-800">{copy.licensesTitle}</h2>
+          <p className="max-w-2xl text-sm text-neutral-600">{copy.licensesHint}</p>
+        </div>
+        <LicensesSection
+          licenses={licenses}
+          accounts={overview.accounts}
+          plans={plans}
+          copy={copy}
+          onSaved={() => void reload()}
+        />
+      </section>
+
+      <section className="space-y-3">
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold text-neutral-800">
+            {copy.transactions.title}
+          </h2>
+          <p className="max-w-2xl text-sm text-neutral-600">{copy.transactions.hint}</p>
+        </div>
+        <TransactionsSection
+          transactions={transactions}
+          accounts={overview.accounts}
+          plans={plans}
+          copy={copy}
+          onSaved={() => void reload()}
+        />
       </section>
 
       <section className="space-y-3">

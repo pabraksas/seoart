@@ -12,6 +12,7 @@ import {
   ideaStatusKey,
   isApprovable,
 } from '@/lib/project-view';
+import { AutoScheduleToggle } from './auto-schedule-toggle';
 
 export async function generateMetadata({
   params,
@@ -92,8 +93,9 @@ export default async function ProjectPage({
     mode: string;
     status: string;
     next_run_at: string | null;
+    auto_schedule: boolean;
   }> = await db.$client`
-    SELECT id, name, url, language, mode, status, next_run_at
+    SELECT id, name, url, language, mode, status, next_run_at, auto_schedule
     FROM projects
     WHERE id = ${id} AND account_id = ${actor.account.id}
     LIMIT 1
@@ -195,15 +197,25 @@ export default async function ProjectPage({
         </div>
       </dl>
 
-      <form method="post" action={`/api/projects/${project.id}/generate`}>
-        <button
-          type="submit"
-          className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700"
-        >
-          {copy.generateCta}
-        </button>
-        <p className="mt-2 max-w-2xl text-sm text-neutral-500">{copy.generateHint}</p>
-      </form>
+      <div className="space-y-3 rounded-xl border border-neutral-200 p-6">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <form method="post" action={`/api/projects/${project.id}/generate`}>
+            <button
+              type="submit"
+              className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700"
+            >
+              {copy.generateCta}
+            </button>
+          </form>
+          <AutoScheduleToggle
+            projectId={project.id}
+            initialChecked={project.auto_schedule}
+            label={copy.autoScheduleLabel}
+            hint={copy.autoScheduleHint}
+          />
+        </div>
+        <p className="max-w-2xl text-sm text-neutral-500">{copy.generateHint}</p>
+      </div>
 
       <EstimateBlock projectId={project.id} copy={dictionary.estimate} />
 

@@ -4,15 +4,22 @@ import Link from 'next/link';
 import { getDb } from '@seobot/db';
 import { getLocale } from '@/lib/i18n';
 import { getProfileCopy, type ProfileValues } from '@/lib/profile-copy';
+import { getScheduleCopy } from '@/lib/schedule-copy';
 import { requireActor } from '@/lib/session';
 
 import { ProfileClient } from './profile-client';
+import { ScheduleClient } from './schedule-client';
 
 /** Строка таблицы projects: в SELECT колонки переименованы алиасами в camelCase. */
 interface Row extends ProfileValues {
   id: string;
   name: string;
   url: string;
+  posts_per_week: number;
+  preferred_weekday: number | null;
+  preferred_hour: number | null;
+  timezone: string;
+  auto_schedule: boolean;
 }
 
 export async function generateMetadata({
@@ -61,7 +68,12 @@ export default async function ProjectSettingsPage({
            key_features AS "keyFeatures",
            pricing_notes AS "pricingNotes",
            faq_notes AS "faqNotes",
-           target_audience AS "targetAudience"
+           target_audience AS "targetAudience",
+           posts_per_week,
+           preferred_weekday,
+           preferred_hour,
+           timezone,
+           auto_schedule
     FROM projects
     WHERE id = ${id} AND account_id = ${actor.account.id}
     LIMIT 1
@@ -88,6 +100,15 @@ export default async function ProjectSettingsPage({
     targetAudience: project.targetAudience,
   };
 
+  const scheduleCopy = getScheduleCopy(locale);
+  const scheduleInitial = {
+    postsPerWeek: project.posts_per_week,
+    preferredWeekday: project.preferred_weekday,
+    preferredHour: project.preferred_hour,
+    timezone: project.timezone,
+    autoSchedule: project.auto_schedule,
+  };
+
   return (
     <div className="space-y-8">
       <div>
@@ -108,6 +129,19 @@ export default async function ProjectSettingsPage({
       </header>
 
       <ProfileClient projectId={project.id} copy={copy} initial={initial} />
+
+      <section className="space-y-4 border-t border-neutral-200 pt-8">
+        <h2 className="text-xl font-semibold tracking-tight">
+          {scheduleCopy.heading}
+        </h2>
+        <p className="max-w-2xl text-sm text-neutral-500">{scheduleCopy.lead}</p>
+        <ScheduleClient
+          projectId={project.id}
+          copy={scheduleCopy}
+          initial={scheduleInitial}
+          locale={locale}
+        />
+      </section>
     </div>
   );
 }

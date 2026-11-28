@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest';
 
-import { BUDGET_POLICIES } from '@seobot/shared';
+import {
+  BILLING_TRANSACTION_KINDS,
+  BILLING_TRANSACTION_SOURCES,
+  BILLING_TRANSACTION_STATUSES,
+  BUDGET_POLICIES,
+} from '@seobot/shared';
 
 import { CREDIT_REASONS, type AdminErrorCode } from './admin-data';
-import { adminErrorText, fill, getAdminCopy, type AdminCopy } from './admin-copy';
+import {
+  adminErrorText,
+  fill,
+  getAdminCopy,
+  transactionErrorText,
+  type AdminCopy,
+} from './admin-copy';
 
 const LOCALES = ['en', 'ru'] as const;
 
@@ -261,5 +272,133 @@ describe('политика бюджета', () => {
     expect(line).toContain('$0.012');
     expect(line).toContain('$59.988');
     expect(line).not.toContain('{');
+  });
+});
+
+describe('транзакции биллинга', () => {
+  it('подписаны все статусы, виды и источники, тексты различаются', () => {
+    for (const locale of LOCALES) {
+      const tx = getAdminCopy(locale).transactions;
+
+      expect(Object.keys(tx.statuses).sort()).toEqual([...BILLING_TRANSACTION_STATUSES].sort());
+      const statusLabels = BILLING_TRANSACTION_STATUSES.map((status) => tx.statuses[status].trim());
+      expect(new Set(statusLabels).size).toBe(statusLabels.length);
+
+      expect(Object.keys(tx.kinds).sort()).toEqual([...BILLING_TRANSACTION_KINDS].sort());
+      const kindLabels = BILLING_TRANSACTION_KINDS.map((value) => tx.kinds[value].trim());
+      expect(new Set(kindLabels).size).toBe(kindLabels.length);
+
+      expect(Object.keys(tx.sources).sort()).toEqual([...BILLING_TRANSACTION_SOURCES].sort());
+      const sourceLabels = BILLING_TRANSACTION_SOURCES.map((value) => tx.sources[value].trim());
+      expect(new Set(sourceLabels).size).toBe(sourceLabels.length);
+    }
+  });
+
+  it('у таблицы транзакций подписаны все десять колонок', () => {
+    for (const locale of LOCALES) {
+      const labels = Object.values(getAdminCopy(locale).transactions.columns);
+      expect(labels).toHaveLength(10);
+      for (const label of labels) {
+        expect(label.trim().length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('en и ru различаются в новых строках', () => {
+    const en = getAdminCopy('en').transactions;
+    const ru = getAdminCopy('ru').transactions;
+    expect(ru.title).not.toBe(en.title);
+    expect(ru.createSubmit).not.toBe(en.createSubmit);
+    expect(ru.confirm).not.toBe(en.confirm);
+    expect(ru.reject).not.toBe(en.reject);
+    expect(keysOf(ru)).toEqual(keysOf(en));
+  });
+
+  it('баннеры решения и ошибка статуса содержат нужные подстановки', () => {
+    for (const locale of LOCALES) {
+      const tx = getAdminCopy(locale).transactions;
+      for (const token of ['{name}', '{kind}']) {
+        expect(tx.created).toContain(token);
+      }
+      for (const token of ['{name}', '{credits}', '{balance}']) {
+        expect(tx.confirmed).toContain(token);
+      }
+      expect(tx.rejectDone).toContain('{name}');
+      expect(tx.errors.notPending).toContain('{status}');
+    }
+  });
+
+  it('баннер подтверждения собирается целиком', () => {
+    for (const locale of LOCALES) {
+      const tx = getAdminCopy(locale).transactions;
+      const notice = fill(tx.confirmed, { name: 'example.com', credits: '+10', balance: 110 });
+      expect(notice).toContain('example.com');
+      expect(notice).toContain('+10');
+      expect(notice).toContain('110');
+      expect(notice).not.toContain('{');
+    }
+  });
+});
+
+describe('transactionErrorText: отказы по заявкам по-человечески', () => {
+  const FIELDS = ['kind', 'planId', 'credits', 'amountUsd', 'periodEnd', 'reason'] as const;
+
+  it('каждое поле 400 получает свой текст, отличный от общего «malformed body»', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      const texts = FIELDS.map((field) => transactionErrorText(copy, 'body', field));
+      for (const text of texts) {
+        expect(text.trim().length).toBeGreaterThan(0);
+        expect(text).not.toBe(copy.errors.body);
+      }
+      expect(new Set(texts).size).toBe(texts.length);
+    }
+  });
+
+  it('409 неPending называет статус и не оставляет подстановок', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      for (const status of BILLING_TRANSACTION_STATUSES) {
+        const text = transactionErrorText(copy, 'notPending', undefined, status);
+        expect(text).toContain(copy.transactions.statuses[status]);
+        expect(text).not.toContain('{');
+        expect(text).not.toBe(copy.errors.body);
+      }
+    }
+  });
+
+  it('409 с незнакомым статусом показывает строку базы, а не пустоту', () => {
+    const copy = getAdminCopy('ru');
+    expect(transactionErrorText(copy, 'notPending', undefined, 'refunded')).toContain('refunded');
+    expect(transactionErrorText(copy, 'notPending')).not.toContain('{');
+  });
+
+  it('404 различает пропавшие аккаунт, тариф и саму заявку', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      const tx = copy.transactions.errors;
+      expect(transactionErrorText(copy, 'notFound', 'accountId')).toBe(tx.accountGone);
+      expect(transactionErrorText(copy, 'notFound', 'planId')).toBe(tx.planGone);
+      expect(transactionErrorText(copy, 'notFound')).toBe(tx.notFound);
+      expect(new Set([tx.accountGone, tx.planGone, tx.notFound]).size).toBe(3);
+    }
+  });
+
+  it('отказ без причины и нехватка кредитов объяснены своими словами', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      expect(transactionErrorText(copy, 'reason')).toBe(copy.transactions.errors.reason);
+      expect(transactionErrorText(copy, 'reason')).not.toBe(copy.errors.body);
+      expect(transactionErrorText(copy, 'insufficient')).toBe(copy.errors.insufficient);
+      expect(transactionErrorText(copy, 'accountId')).toBe(copy.transactions.errors.accountGone);
+    }
+  });
+
+  it('неизвестный код остаётся общим текстом body', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      expect(transactionErrorText(copy, 'made-up')).toBe(copy.errors.body);
+      expect(transactionErrorText(copy, '')).toBe(copy.errors.body);
+    }
   });
 });

@@ -620,6 +620,8 @@ export const en = {
       creditsLabel: 'Credits',
       generateCta: 'Generate now',
       approveCta: 'Approve',
+      autoScheduleLabel: 'Auto schedule',
+      autoScheduleHint: 'When off, the agent waits for “Generate now”.',
       /** Баннер после редиректа «Generate now»: статусы ?started= / ?error=. */
       banners: {
         started:

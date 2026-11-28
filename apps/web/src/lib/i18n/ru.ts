@@ -611,6 +611,8 @@ export const ru: Dictionary = {
       creditsLabel: 'Кредиты',
       generateCta: 'Сгенерировать сейчас',
       approveCta: 'Одобрить',
+      autoScheduleLabel: 'Автопланирование',
+      autoScheduleHint: 'Когда выключено, агент ждёт «Сгенерировать сейчас».',
       /** Баннер после редиректа «Сгенерировать сейчас»: статусы ?started= / ?error=. */
       banners: {
         started:
