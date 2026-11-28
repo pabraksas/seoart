@@ -64,6 +64,20 @@
       "when": 1795622294257,
       "tag": "0008_organic_pretty_boy",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1795894191214,
+      "tag": "0009_nifty_zodiak",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1795895554344,
+      "tag": "0010_burly_phil_sheldon",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,9 @@
 /**
  * Биллинг для web: тарифная сетка, денежный бюджет тарифа, checkout и
- * применение webhook-событий к базе.
+ * применение webhook-событий к базе. Каждое «денежное» событие провайдера
+ * оставляет строку в `billing_transactions` — книгу транзакций, которая
+ * переживает перезапуск процесса и превращает неразобранные события в очередь
+ * для админки.
  *
  * Разделение ответственности (ADR 0005): правила «что сделать с событием» живут
  * в `@seobot/shared` (`decideBillingAction`), здесь только SQL — чтение планов,
@@ -21,9 +24,11 @@ import {
   BILLING_PROVIDER,
   createEventLedger,
   decideBillingAction,
+  decideWebhookTransaction,
   isAppError,
   priceUsdToCents,
   type BillingProvider,
+  type BillingTransactionStatus,
   type BillingWebhookEvent,
   type BudgetPolicy,
   type SubscriptionStatus,
@@ -35,6 +40,7 @@ import {
   fromUsdMicro,
   isUuid,
   isoOf,
+  toBillingTxStatus,
   toInt,
   usdMicro,
 } from './admin-data';
@@ -546,7 +552,9 @@ export function formatDateTime(iso: string | null, locale: 'en' | 'ru'): string 
  * Журнал обработанных `event.id` на процесс.
  *
  * Повторная доставка того же события не должна начислять кредиты второй раз.
- * Журнал живёт в памяти, а после перезапуска дубль ловит второй уровень —
+ * Это быстрый отказ без похода в базу; надёжность у неё память процесса,
+ * поэтому ниже — второй и главный уровень: строка в `billing_transactions`
+ * с `external_id = event.id`, которая переживает перезапуск. Третий уровень —
  * сверка `subscriptions.current_period_end` в `decideBillingAction`.
  */
 export const billingEvents = createEventLedger();
@@ -656,6 +664,94 @@ async function upsertSubscription(
 }
 
 /**
+ * Короткий слепок строки `billing_transactions`: достаточно id и статуса,
+ * чтобы решить, можно ли брать событие в работу и что обновлять.
+ */
+export interface TransactionStamp {
+  readonly id: string;
+  readonly status: BillingTransactionStatus;
+}
+
+interface TransactionStampRow {
+  readonly id: string;
+  readonly status: unknown;
+}
+
+/**
+ * Найти строку книги по `id` события и заблокировать её.
+ *
+ * Блокировка нужна, чтобы две параллельные доставки (или подтверждение в
+ * админке и ретрай провайдера) не решили обе «я первая» и не начислили дважды.
+ */
+async function lockTransactionByExternalId(
+  sql: SqlExecutor,
+  externalId: string,
+): Promise<TransactionStamp | null> {
+  const rows = await sql<TransactionStampRow>`
+    SELECT id, status FROM billing_transactions
+    WHERE external_id = ${externalId}
+    FOR UPDATE
+  `;
+  const row = rows[0];
+  return row === undefined ? null : { id: row.id, status: toBillingTxStatus(row.status) };
+}
+
+/** Что-known о событии — то, что кладём в книгу транзакций. */
+interface WebhookRecord {
+  readonly accountId: string | null;
+  readonly planId: string | null;
+  readonly status: 'pending' | 'duplicate' | 'completed';
+  readonly credits: number | null;
+  readonly periodEnd: string | null;
+}
+
+/**
+ * Записать событие в книгу транзакций (`source = 'webhook'`).
+ *
+ * Если строка уже была — событие вернулось после того, как его не сумели
+ * привязать к аккаунту, — мы обновляем её, а не заводим вторую: `external_id`
+ * один на все доставки. `COALESCE` сохраняет то, что уже известно (например
+ * кредиты, проставленные оператором), и дописывает новое.
+ *
+ * Новая строка вставляется с `ON CONFLICT (external_id) DO NOTHING`: параллельная
+ * доставка из другого процесса не должна ронять нашу транзакцию — она проиграет
+ * первому и увидит готовую строку на следующем входе.
+ */
+async function recordWebhookEvent(
+  sql: SqlExecutor,
+  prior: TransactionStamp | null,
+  event: BillingWebhookEvent,
+  record: WebhookRecord,
+): Promise<void> {
+  const completed = record.status === 'completed';
+
+  if (prior !== null) {
+    await sql`
+      UPDATE billing_transactions
+         SET account_id = COALESCE(${record.accountId}, account_id),
+             plan_id = COALESCE(${record.planId}, plan_id),
+             credits = COALESCE(${record.credits}, credits),
+             period_end = COALESCE(${record.periodEnd}, period_end),
+             provider_ref = COALESCE(${event.providerRef}, provider_ref),
+             status = ${record.status},
+             completed_at = CASE WHEN ${completed} THEN NOW() ELSE completed_at END,
+             updated_at = NOW()
+       WHERE id = ${prior.id}
+    `;
+    return;
+  }
+
+  await sql`
+    INSERT INTO billing_transactions
+      (account_id, kind, plan_id, credits, period_end, external_id, provider_ref, status, source)
+    VALUES
+      (${record.accountId}, 'plan', ${record.planId}, ${record.credits}, ${record.periodEnd},
+       ${event.eventId}, ${event.providerRef}, ${record.status}, 'webhook')
+    ON CONFLICT (external_id) DO NOTHING
+  `;
+}
+
+/**
  * Применить событие провайдера к базе.
  *
  * Подписку отменяем без возврата кредитов: списанное за период уже потрачено
@@ -663,6 +759,12 @@ async function upsertSubscription(
  *
  * Всё в одной транзакции: либо подписка обновлена и кредиты начислены вместе
  * со строкой журнала, либо ничего — иначе повтор webhook удвоит баланс.
+ *
+ * Каждое привязанное к деньгам событие оставляет строку в
+ * `billing_transactions` (`external_id = event.id`, `source = 'webhook'`):
+ * начислили — `completed`, уже было — `duplicate`, не поняли, чьё это —
+ * `pending`, чтобы админ разобрался. До появления книги такие «непонятные»
+ * события жили только в памяти процесса и пропадали при перезапуске.
  */
 export async function applyBillingEvent(
   sql: SqlExecutor,
@@ -673,34 +775,59 @@ export async function applyBillingEvent(
   }
 
   return sql.begin(async (tx) => {
+    const prior = await lockTransactionByExternalId(tx, event.eventId);
+    if (prior !== null && prior.status !== 'pending') {
+      return { kind: 'duplicate' } as const;
+    }
+
     const accountId = await resolveAccountId(tx, event);
+    const existing =
+      accountId === null ? null : await loadSubscription(tx, accountId, event.providerRef);
+    const action = decideBillingAction(event, existing);
+
+    // Grant без provider_ref нечем связать с повторной доставкой — начислять
+    // опасно; аккаунта нет — начислять некому. Правило здесь одно на всё решение
+    // (и его же пересказывают проверки ниже, чтобы типы сошлись).
+    const resolved =
+      accountId !== null && (action.kind !== 'grant' || event.providerRef !== null);
+
+    const disposition = decideWebhookTransaction({
+      // Подпись проверена провайдером: на битой он бросает ошибку до вызова нас.
+      signatureValid: true,
+      resolved,
+      action,
+    });
+
+    if (!disposition.record) {
+      return { kind: 'ignored' } as const;
+    }
+
+    const planId = event.planId ?? existing?.planId ?? null;
+    const plan =
+      action.kind === 'grant' && planId !== null ? await getBillingPlan(tx, planId) : null;
+    const delta = plan?.creditsPerPeriod ?? 0;
+
+    await recordWebhookEvent(tx, prior, event, {
+      accountId,
+      planId,
+      status: disposition.status,
+      credits: action.kind === 'grant' && delta > 0 ? delta : null,
+      periodEnd: event.currentPeriodEnd,
+    });
+
     if (accountId === null) {
       return { kind: 'unresolved' } as const;
     }
-
-    const existing = await loadSubscription(tx, accountId, event.providerRef);
-    const action = decideBillingAction(event, existing);
-
-    if (action.kind === 'skip') {
-      return { kind: 'ignored' } as const;
-    }
-    if (action.kind === 'duplicate') {
+    if (disposition.status === 'duplicate') {
       return { kind: 'duplicate' } as const;
     }
     if (action.kind === 'cancel') {
       await markCanceled(tx, accountId, event.providerRef);
       return { kind: 'canceled' } as const;
     }
-
-    // grant: без provider_ref нечем связать повторную доставку — не начисляем.
-    const providerRef = event.providerRef;
-    if (providerRef === null) {
+    if (event.providerRef === null) {
       return { kind: 'unresolved' } as const;
     }
-
-    const planId = event.planId ?? existing?.planId ?? null;
-    const plan = planId === null ? null : await getBillingPlan(tx, planId);
-    const delta = plan?.creditsPerPeriod ?? 0;
 
     const locked = await tx<{ credits: unknown }>`
       SELECT credits FROM accounts WHERE id = ${accountId} FOR UPDATE
@@ -709,10 +836,11 @@ export async function applyBillingEvent(
 
     await upsertSubscription(tx, {
       accountId,
-      providerRef,
+      providerRef: event.providerRef,
       planId,
-      status: action.status,
-      currentPeriodEnd: action.currentPeriodEnd,
+      status: action.kind === 'grant' ? action.status : 'active',
+      currentPeriodEnd:
+        action.kind === 'grant' ? action.currentPeriodEnd : event.currentPeriodEnd,
       creditsSnapshot: delta,
     });
 

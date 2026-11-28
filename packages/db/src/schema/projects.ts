@@ -48,6 +48,12 @@ export const projects = pgTable(
     targetAudience: text('target_audience'),
     mode: projectMode('mode').notNull().default('review'),
     postsPerWeek: integer('posts_per_week').notNull().default(1),
+    /**
+     * Автопланирование: планировщик сам ставит проекту первый слот, если у него
+     * `next_run_at` пуст. Выключенный флаг означает «расписание ведёт человек» —
+     * такой проект стартует только от кнопки «Generate now».
+     */
+    autoSchedule: boolean('auto_schedule').notNull().default(true),
     /** 0 = воскресенье … 6 = суббота; null — день не задан. */
     preferredWeekday: smallint('preferred_weekday'),
     /** Час запуска в 24-часовом формате таймзоны проекта. */

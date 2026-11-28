@@ -11,23 +11,38 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  BILLING_TRANSACTION_KINDS,
+  BILLING_TRANSACTION_SOURCES,
+  BILLING_TRANSACTION_STATUSES,
   buildCheckoutParams,
   buildSignatureHeader,
+  canTransition,
   checkoutFormBody,
   createEventLedger,
   createStripeBillingProvider,
   decideBillingAction,
+  decideConfirm,
+  decideReject,
+  decideWebhookTransaction,
   firstIsoDate,
+  isBillingTransactionKind,
+  isBillingTransactionSource,
+  isBillingTransactionStatus,
+  isSettledStatus,
   mapProviderStatus,
   parseSignatureHeader,
   parseStripeEvent,
   priceUsdToCents,
   readBillingConfig,
+  shouldAccrue,
   signaturePayload,
   signWebhookPayload,
+  TRANSACTION_TRANSITIONS,
   toEpochSeconds,
   verifyStripeSignature,
   billingReturnUrls,
+  type BillingAction,
+  type BillingTransactionStatus,
   type BillingWebhookEvent,
   type CheckoutRequest,
   type ExistingSubscription,
@@ -656,5 +671,175 @@ describe('createStripeBillingProvider — handleWebhook', () => {
     await expect(silent.handleWebhook({ rawBody: '{}', signatureHeader: 't=1,v1=aa' })).rejects.toThrowError(
       /STRIPE_WEBHOOK_SECRET не задан/,
     );
+  });
+});
+
+// ── Транзакция биллинга: статусы и решения ──────────────────────────────────
+
+const GRANT: BillingAction = { kind: 'grant', status: 'active', currentPeriodEnd: null };
+const CANCEL: BillingAction = { kind: 'cancel' };
+const DUPLICATE: BillingAction = { kind: 'duplicate' };
+const SKIP: BillingAction = { kind: 'skip' };
+
+const webhookOf = (
+  resolved: boolean,
+  action: BillingAction,
+  signatureValid = true,
+) => decideWebhookTransaction({ signatureValid, resolved, action });
+
+describe('справочники транзакций биллинга', () => {
+  it('виды, статусы и источники — ровно как в enum схемы', () => {
+    expect(BILLING_TRANSACTION_KINDS).toEqual(['credits', 'plan']);
+    expect(BILLING_TRANSACTION_STATUSES).toEqual([
+      'pending',
+      'completed',
+      'rejected',
+      'duplicate',
+    ]);
+    expect(BILLING_TRANSACTION_SOURCES).toEqual(['webhook', 'manual']);
+  });
+
+  it('type guards принимают свои значения и отвергают чужие', () => {
+    expect(isBillingTransactionKind('credits')).toBe(true);
+    expect(isBillingTransactionKind('plan')).toBe(true);
+    expect(isBillingTransactionKind('refund')).toBe(false);
+    expect(isBillingTransactionStatus('pending')).toBe(true);
+    expect(isBillingTransactionStatus('confirmed')).toBe(false);
+    expect(isBillingTransactionStatus(null)).toBe(false);
+    expect(isBillingTransactionSource('webhook')).toBe(true);
+    expect(isBillingTransactionSource('stripe')).toBe(false);
+  });
+});
+
+describe('переходы статусов', () => {
+  it('из pending доступны все три решения', () => {
+    expect(canTransition('pending', 'completed')).toBe(true);
+    expect(canTransition('pending', 'rejected')).toBe(true);
+    expect(canTransition('pending', 'duplicate')).toBe(true);
+  });
+
+  it('у принятых решений исходящих переходов нет', () => {
+    for (const from of ['completed', 'rejected', 'duplicate'] as const) {
+      expect(TRANSACTION_TRANSITIONS[from]).toEqual([]);
+      for (const to of BILLING_TRANSACTION_STATUSES) {
+        expect(canTransition(from, to)).toBe(false);
+      }
+    }
+  });
+
+  it('сам переход не разрешён: pending → pending ничего не решает', () => {
+    expect(canTransition('pending', 'pending')).toBe(false);
+  });
+
+  it('settled — всё, что не pending', () => {
+    expect(isSettledStatus('pending')).toBe(false);
+    expect(isSettledStatus('completed')).toBe(true);
+    expect(isSettledStatus('rejected')).toBe(true);
+    expect(isSettledStatus('duplicate')).toBe(true);
+  });
+});
+
+describe('confirm и reject', () => {
+  it('pending подтверждается в completed', () => {
+    expect(decideConfirm('pending')).toEqual({ kind: 'apply', status: 'completed' });
+  });
+
+  it('повторный confirm улаженной транзакции ничего не делает', () => {
+    expect(decideConfirm('completed')).toEqual({ kind: 'settled' });
+    expect(decideConfirm('duplicate')).toEqual({ kind: 'settled' });
+  });
+
+  it('отклонённую транзакцию подтвердить нельзя', () => {
+    expect(decideConfirm('rejected')).toEqual({ kind: 'refused' });
+  });
+
+  it('pending отклоняется в rejected', () => {
+    expect(decideReject('pending')).toEqual({ kind: 'apply', status: 'rejected' });
+  });
+
+  it('отказ по duplicate и rejected — уже улажено', () => {
+    expect(decideReject('duplicate')).toEqual({ kind: 'settled' });
+    expect(decideReject('rejected')).toEqual({ kind: 'settled' });
+  });
+
+  it('выданное отказом не откатить', () => {
+    expect(decideReject('completed')).toEqual({ kind: 'refused' });
+  });
+});
+
+describe('правило «не начислить дважды»', () => {
+  it('деньги даёт только pending → completed', () => {
+    expect(shouldAccrue('pending', 'completed')).toBe(true);
+  });
+
+  it('остальные переходы и повторные подтверждения денег не дают', () => {
+    const pairs: Array<[BillingTransactionStatus, BillingTransactionStatus]> = [
+      ['completed', 'completed'],
+      ['duplicate', 'completed'],
+      ['rejected', 'completed'],
+      ['pending', 'rejected'],
+      ['pending', 'duplicate'],
+      ['pending', 'pending'],
+    ];
+    for (const [from, to] of pairs) {
+      expect(shouldAccrue(from, to)).toBe(false);
+    }
+  });
+
+  it('второй confirm применённой транзакции не начисляет', () => {
+    const first = decideConfirm('pending');
+    const applied: BillingTransactionStatus = first.kind === 'apply' ? first.status : 'rejected';
+    const second = decideConfirm(applied);
+    expect(second.kind).toBe('settled');
+    expect(shouldAccrue(applied, 'completed')).toBe(false);
+  });
+});
+
+describe('решение по webhook-событию', () => {
+  it('непроверенная подпись — в книгу не пишем', () => {
+    expect(webhookOf(true, GRANT, false)).toEqual({ record: false, status: null, grant: false });
+  });
+
+  it('чужое событие (skip) — не транзакция', () => {
+    expect(webhookOf(true, SKIP)).toEqual({ record: false, status: null, grant: false });
+  });
+
+  it('аккаунт не привязан — pending, денег нет', () => {
+    expect(webhookOf(false, GRANT)).toEqual({
+      record: true,
+      status: 'pending',
+      grant: false,
+    });
+  });
+
+  it('повтор периода — duplicate без начисления', () => {
+    expect(webhookOf(true, DUPLICATE)).toEqual({
+      record: true,
+      status: 'duplicate',
+      grant: false,
+    });
+  });
+
+  it('валидная оплата — completed с начислением', () => {
+    expect(webhookOf(true, GRANT)).toEqual({
+      record: true,
+      status: 'completed',
+      grant: true,
+    });
+  });
+
+  it('отмена подписки — completed, но кредиты не начисляем', () => {
+    expect(webhookOf(true, CANCEL)).toEqual({
+      record: true,
+      status: 'completed',
+      grant: false,
+    });
+  });
+
+  it('неразобранный grant остаётся pending и не начисляет — правило для любого статуса', () => {
+    const decision = webhookOf(false, GRANT);
+    expect(decision.status).toBe('pending');
+    expect(decision.grant).toBe(false);
+    expect(shouldAccrue('pending', 'pending')).toBe(false);
   });
 });

@@ -666,6 +666,174 @@ function grantAction(event: BillingWebhookEvent): BillingAction {
   };
 }
 
+// ── Транзакция биллинга: статусы и решение по ним ───────────────────────────
+
+/**
+ * Транзакция биллинга — запись «нам должны выдать деньги/кредиты» с её судьбой
+ * (таблица `billing_transactions`). Правила ниже отвечают только на три вопроса:
+ * можно ли переходить из статуса в статус, выдавать ли при этом деньги и с
+ * каким статусом сохранить событие провайдера. SQL и HTTP к ним не относятся.
+ */
+export const BILLING_TRANSACTION_KINDS = ['credits', 'plan'] as const;
+
+export type BillingTransactionKind = (typeof BILLING_TRANSACTION_KINDS)[number];
+
+export const BILLING_TRANSACTION_STATUSES = [
+  'pending',
+  'completed',
+  'rejected',
+  'duplicate',
+] as const;
+
+export type BillingTransactionStatus = (typeof BILLING_TRANSACTION_STATUSES)[number];
+
+export const BILLING_TRANSACTION_SOURCES = ['webhook', 'manual'] as const;
+
+export type BillingTransactionSource = (typeof BILLING_TRANSACTION_SOURCES)[number];
+
+export function isBillingTransactionKind(raw: unknown): raw is BillingTransactionKind {
+  return typeof raw === 'string' && (BILLING_TRANSACTION_KINDS as readonly string[]).includes(raw);
+}
+
+export function isBillingTransactionStatus(
+  raw: unknown,
+): raw is BillingTransactionStatus {
+  return (
+    typeof raw === 'string' && (BILLING_TRANSACTION_STATUSES as readonly string[]).includes(raw)
+  );
+}
+
+export function isBillingTransactionSource(
+  raw: unknown,
+): raw is BillingTransactionSource {
+  return (
+    typeof raw === 'string' && (BILLING_TRANSACTION_SOURCES as readonly string[]).includes(raw)
+  );
+}
+
+/**
+ * Разрешённые переходы. `pending` — единственный «живой» статус: из него можно
+ * выдать (`completed`), отказаться (`rejected`) или признать повтором
+ * (`duplicate`). Обратных ходов нет: выдача кредита уже отразилась в балансе,
+ * и «развыдать» её нельзя — для этого существует отдельная ручная операция
+ * (`/api/admin/credits`), которая оставляет свой след в журнале
+ * `credit_transactions`.
+ */
+export const TRANSACTION_TRANSITIONS: Readonly<
+  Record<BillingTransactionStatus, readonly BillingTransactionStatus[]>
+> = {
+  pending: ['completed', 'rejected', 'duplicate'],
+  completed: [],
+  rejected: [],
+  duplicate: [],
+};
+
+/** Переход разрешён схемой состояний? */
+export function canTransition(
+  from: BillingTransactionStatus,
+  to: BillingTransactionStatus,
+): boolean {
+  return TRANSACTION_TRANSITIONS[from].includes(to);
+}
+
+/** Статус, из которого ничего не делается: решение принято и оно окончательное. */
+export function isSettledStatus(status: BillingTransactionStatus): boolean {
+  return status !== 'pending';
+}
+
+/**
+ * Решение по подтверждению транзакции.
+ *
+ * `apply` — единственная ветка, которая трогает баланс. `settled` — транзакция
+ * уже улажена (`completed` или `duplicate`): повторный confirm обязан пройти
+ * без начислений, иначе перезагрузка страницы или ретрай HTTP удвоят кредиты.
+ * `refused` — оператор отказал: подтверждение возможно только новой транзакцией,
+ * чтобы в аудите остались оба решения.
+ */
+export type ConfirmDecision =
+  | { readonly kind: 'apply'; readonly status: 'completed' }
+  | { readonly kind: 'settled' }
+  | { readonly kind: 'refused' };
+
+export function decideConfirm(status: BillingTransactionStatus): ConfirmDecision {
+  if (status === 'pending') {
+    return { kind: 'apply', status: 'completed' };
+  }
+  if (status === 'completed' || status === 'duplicate') {
+    return { kind: 'settled' };
+  }
+  return { kind: 'refused' };
+}
+
+/**
+ * Решение по отказу. Отказ по уже улаженной транзакции — тоже «ничего не делать»:
+ * `duplicate` и так не начислял, а `completed` отменить отказом нельзя.
+ */
+export type RejectDecision =
+  | { readonly kind: 'apply'; readonly status: 'rejected' }
+  | { readonly kind: 'settled' }
+  | { readonly kind: 'refused' };
+
+export function decideReject(status: BillingTransactionStatus): RejectDecision {
+  if (status === 'pending') {
+    return { kind: 'apply', status: 'rejected' };
+  }
+  if (status === 'completed') {
+    return { kind: 'refused' };
+  }
+  return { kind: 'settled' };
+}
+
+/**
+ * Деньги выдавать? Только на переходе `pending → completed`.
+ *
+ * Все остальные ветки — в том числе повторный confirm уже применённой
+ * транзакции — не имеют права менять баланс: правило «не начислить дважды»
+ * держится на этом предикате, а не на аккуратности вызывающего кода.
+ */
+export function shouldAccrue(
+  from: BillingTransactionStatus,
+  to: BillingTransactionStatus,
+): boolean {
+  return canTransition(from, to) && from === 'pending' && to === 'completed';
+}
+
+/** Что делать с событием провайдера в книге транзакций. */
+export type WebhookDisposition =
+  /** В книгу не пишем: событие не про деньги или подпись не проверена. */
+  | { readonly record: false; readonly status: null; readonly grant: false }
+  /** Аккаунт не удалось привязать: ждёт человека. */
+  | { readonly record: true; readonly status: 'pending'; readonly grant: false }
+  /** Такой платёж уже учтён. */
+  | { readonly record: true; readonly status: 'duplicate'; readonly grant: false }
+  /** Событие отрабатываем; `grant` — начислять ли кредиты (отмена их не даёт). */
+  | { readonly record: true; readonly status: 'completed'; readonly grant: boolean };
+
+/**
+ * Статус новой транзакции для события с проверенной подписью.
+ *
+ * Порядок мыслей тот же, что у оператора: сначала «это вообще про деньги?»
+ * (чужие типы событий не заводят строк), потом «кому это?» (не привязали —
+ * оставляем `pending`, чтобы долг не исчез), и только потом «начислять ли?»
+ * (решает `decideBillingAction`: он знает про конец периода и дубликаты).
+ */
+export function decideWebhookTransaction(input: {
+  readonly signatureValid: boolean;
+  readonly resolved: boolean;
+  readonly action: BillingAction;
+}): WebhookDisposition {
+  if (!input.signatureValid || input.action.kind === 'skip') {
+    return { record: false, status: null, grant: false };
+  }
+  if (!input.resolved) {
+    return { record: true, status: 'pending', grant: false };
+  }
+  if (input.action.kind === 'duplicate') {
+    return { record: true, status: 'duplicate', grant: false };
+  }
+  return { record: true, status: 'completed', grant: input.action.kind === 'grant' };
+}
+
 // ── Stripe-адаптер ───────────────────────────────────────────────────────────
 
 /** Адрес API Stripe; свое значение нужно тестам и прокси. */

@@ -8,13 +8,17 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { Queue } from 'bullmq';
+import { WEEK_MS } from '@seobot/shared';
 import type { DepsOptions } from './deps';
 import type { IdeaCandidate, PipelineDeps, RawCandidate } from '@seobot/agents';
 
 import {
+  armUnslottedProjects,
+  ARM_PER_TICK,
   createTickHandler,
   NO_BUDGET_RETRY_MS,
   NO_CREDITS_RETRY_MS,
+  projectFirstRunAt,
   projectNextRunAt,
   resolveProjectBudget,
   runScheduledGeneration,
@@ -37,6 +41,7 @@ import type {
   ScheduleResult,
   SchedulerRepository,
   SeededIdea,
+  UnslottedProject,
 } from './repository';
 
 type ArticleQueue = Queue<ArticleGenerateJobData, ArticleGenerateJobResult>;
@@ -84,8 +89,30 @@ function plannedHeadline(overrides: Partial<PlannedHeadline> = {}): PlannedHeadl
   };
 }
 
+/**
+ * Проект без планового слота — тот, что находит `unslottedProjects`.
+ * По умолчанию с включённым автопланированием: «новый проект, о котором
+ * планировщик ещё ничего не планировал».
+ */
+function unslottedProject(overrides: Partial<UnslottedProject> = {}): UnslottedProject {
+  return {
+    id: 'project-new',
+    name: 'Новый проект',
+    postsPerWeek: 1,
+    preferredWeekday: 1, // понедельник
+    preferredHour: 9,
+    timezone: 'Europe/Moscow',
+    autoSchedule: true,
+    ...overrides,
+  };
+}
+
 interface FakeRepoOptions {
   readonly projects?: DueProject[];
+  /** Проекты без слота, которые автопланирование находит в базе. По умолчанию их нет. */
+  readonly unslotted?: UnslottedProject[];
+  /** Что вернёт `setFirstRunAt`: `false` — слот уже поставил кто-то другой. */
+  readonly firstSlotSet?: boolean;
   /** `null` — идей нет; по умолчанию одна planned-идея. */
   readonly idea?: PlannedIdea | null;
   /** `null` — headlines нет; по умолчанию headlines нет вообще. */
@@ -124,6 +151,10 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
   const projects = options.projects ?? [dueProject()];
 
   const dueProjects = vi.fn(async () => projects);
+  const unslottedProjects = vi.fn(async () => options.unslotted ?? []);
+  const setFirstRunAt = vi.fn(
+    async (_projectId: string, _nextRunAt: Date) => options.firstSlotSet ?? true,
+  );
   const nextPlannedHeadline = vi.fn(async () => options.headline ?? null);
   const nextPlannedIdea = vi.fn(async () =>
     options.idea === undefined ? plannedIdea() : options.idea,
@@ -155,6 +186,8 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
 
   const repo = {
     dueProjects,
+    unslottedProjects,
+    setFirstRunAt,
     nextPlannedHeadline,
     nextPlannedIdea,
     takenSlugs,
@@ -167,6 +200,8 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
   return {
     repo,
     dueProjects,
+    unslottedProjects,
+    setFirstRunAt,
     nextPlannedHeadline,
     nextPlannedIdea,
     shiftNextRun,
@@ -498,6 +533,8 @@ describe('тикер: онбординг идей', () => {
     });
     const repo = {
       dueProjects: vi.fn(async () => projects),
+      unslottedProjects: vi.fn(async () => []),
+      setFirstRunAt: vi.fn(async () => true),
       nextPlannedHeadline: vi.fn(async () => null),
       nextPlannedIdea: vi.fn(async () => null),
       takenSlugs: vi.fn(async () => []),
@@ -548,6 +585,8 @@ describe('тикер: устойчивость', () => {
     });
     const repo = {
       dueProjects: vi.fn(async () => projects),
+      unslottedProjects: vi.fn(async () => []),
+      setFirstRunAt: vi.fn(async () => true),
       nextPlannedHeadline: vi.fn(async () => null),
       nextPlannedIdea: vi.fn(async () => plannedIdea()),
       takenSlugs: vi.fn(async () => []),
@@ -582,8 +621,12 @@ describe('тикер: устойчивость', () => {
       await block;
       return [];
     });
+    /** Очередь микрозадач: таймер на 0 мс отрабатывает после всех `.then`. */
+    const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
     const repo = {
       dueProjects,
+      unslottedProjects: vi.fn(async () => []),
+      setFirstRunAt: vi.fn(async () => true),
       nextPlannedIdea: vi.fn(async () => null),
       takenSlugs: vi.fn(async () => []),
       shiftNextRun: vi.fn(async () => undefined),
@@ -597,13 +640,17 @@ describe('тикер: устойчивость', () => {
     const handler = createTickHandler(ports);
 
     handler(new Date());
+    // Тик начинается с автопланирования (см. `runScheduledGeneration`), поэтому
+    // до `dueProjects` он успевает снять один await. Прокручиваем очередь
+    // микрозадач — и только потом смотрим, что первый тик занял флаг `running`.
+    await flush();
     handler(new Date());
 
     expect(dueProjects).toHaveBeenCalledTimes(1);
     expect(logs.join('\n')).toContain('предыдущий тик ещё выполняется');
 
     release();
-    await Promise.resolve();
+    await flush();
     expect(dueProjects).toHaveBeenCalledTimes(1);
   });
 });
@@ -621,6 +668,128 @@ describe('расчёт следующего слота в планировщик
     expect(projectNextRunAt(dueProject({ nextRunAt: future }), NOW).getTime()).toBeGreaterThan(
       future.getTime(),
     );
+  });
+});
+
+describe('автопланирование: первый слот проекту без расписания', () => {
+  it('проект без слота получает первый слот по своим настройкам и в своей таймзоне', async () => {
+    const { repo, setFirstRunAt, unslottedProjects } = createFakeRepo({
+      projects: [],
+      unslotted: [unslottedProject()],
+    });
+    const { queue } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(armUnslottedProjects(ports, NOW)).resolves.toBe(1);
+
+    expect(unslottedProjects).toHaveBeenCalledWith(ARM_PER_TICK);
+    const [projectId, first] = setFirstRunAt.mock.calls[0] ?? [];
+    expect(projectId).toBe('project-new');
+    // 9:00 по Москве в понедельник = 06:00 UTC: не серверное время и не UTC-«9».
+    expect((first as Date).toISOString()).toBe('2026-11-23T06:00:00.000Z');
+    expect(logs.join('\n')).toContain('автопланирование: первый слот');
+  });
+
+  it('armLimit важнее значения по умолчанию', async () => {
+    const { repo, unslottedProjects } = createFakeRepo({ projects: [] });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(armUnslottedProjects({ ...ports, armLimit: 5 }, NOW)).resolves.toBe(0);
+    expect(unslottedProjects).toHaveBeenCalledWith(5);
+  });
+
+  it('несколько постов в неделю без дня и часа — равномерный шаг от «сейчас»', async () => {
+    const { repo, setFirstRunAt } = createFakeRepo({
+      projects: [],
+      unslotted: [
+        unslottedProject({ postsPerWeek: 2, preferredWeekday: null, preferredHour: null }),
+      ],
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(armUnslottedProjects(ports, NOW)).resolves.toBe(1);
+
+    const first = setFirstRunAt.mock.calls[0]?.[1] as Date;
+    expect(first.getTime()).toBe(NOW.getTime() + WEEK_MS / 2);
+  });
+
+  it('битая частота в строке проекта не ломает первый слот: считаем один пост в неделю', () => {
+    expect(projectFirstRunAt(unslottedProject({ postsPerWeek: 0 }), NOW).toISOString()).toBe(
+      '2026-11-23T06:00:00.000Z',
+    );
+  });
+
+  it('auto_schedule выключен — первый слот не ставим', async () => {
+    const { repo, setFirstRunAt } = createFakeRepo({
+      projects: [],
+      unslotted: [unslottedProject({ autoSchedule: false })],
+    });
+    const { queue } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(armUnslottedProjects(ports, NOW)).resolves.toBe(0);
+    expect(setFirstRunAt).not.toHaveBeenCalled();
+    expect(logs.join('\n')).toContain('auto_schedule выключен');
+  });
+
+  it('слот уже поставлен не нами — не перезаписываем', async () => {
+    const { repo, setFirstRunAt } = createFakeRepo({
+      projects: [],
+      unslotted: [unslottedProject()],
+      firstSlotSet: false,
+    });
+    const { queue } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(armUnslottedProjects(ports, NOW)).resolves.toBe(0);
+    expect(setFirstRunAt).toHaveBeenCalledTimes(1);
+    expect(logs.join('\n')).toContain('не перезаписываю');
+  });
+
+  it('сбой списка проектов не валит тик: наступившие слоты обрабатываются', async () => {
+    const { repo, unslottedProjects, scheduleArticle } = createFakeRepo();
+    unslottedProjects.mockRejectedValueOnce(new Error('база легла'));
+    const { queue, add } = createFakeQueue();
+    const { ports, logs } = createPorts(repo, queue);
+
+    await expect(runScheduledGeneration(ports)).resolves.toBe(1);
+    expect(scheduleArticle).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(logs.join('\n')).toContain('автопланирование в этом тике пропущено');
+  });
+
+  it('тик вооружает раньше, чем берёт проекты с наступившим слотом', async () => {
+    const { repo, unslottedProjects, setFirstRunAt, dueProjects } = createFakeRepo({
+      unslotted: [unslottedProject()],
+    });
+    const { queue } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await runScheduledGeneration(ports);
+
+    expect(unslottedProjects).toHaveBeenCalledTimes(1);
+    expect(setFirstRunAt).toHaveBeenCalledTimes(1);
+    const armedAt = unslottedProjects.mock.invocationCallOrder[0];
+    const dueAt = dueProjects.mock.invocationCallOrder[0];
+    expect(armedAt).toBeDefined();
+    expect(dueAt).toBeDefined();
+    expect(armedAt as number).toBeLessThan(dueAt as number);
+  });
+
+  it('наступивший слот тикает независимо от автопланирования (ручной Generate now)', async () => {
+    // «Generate now» в вебе пишет `next_run_at = NOW()` своим запросом, не глядя
+    // на флаг; для планировщика это обычный наступивший слот, и вооружение ему
+    // не нужно вовсе.
+    const { repo, scheduleArticle, unslottedProjects } = createFakeRepo();
+    const { queue, add } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('scheduled');
+    expect(unslottedProjects).not.toHaveBeenCalled();
+    expect(scheduleArticle).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(1);
   });
 });
 

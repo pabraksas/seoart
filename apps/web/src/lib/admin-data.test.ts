@@ -562,3 +562,868 @@ describe('goesNegative', () => {
     expect(goesNegative(null, -1)).toBe(true);
   });
 });
+
+// ── Планы, лицензии и транзакции: разбор и применение ────────────────────────
+
+import {
+  confirmTransaction,
+  createPendingTransaction,
+  creditReasonForDelta,
+  errorBodyOf,
+  issueLicense,
+  manualProviderRef,
+  moveLicensePeriod,
+  parseLicenseCommand,
+  parseLicensePeriodPatch,
+  parseNonNegativeInt,
+  parsePeriodEnd,
+  parsePlanPatch,
+  parseRejectCommand,
+  parseTransactionCommand,
+  parseUsd,
+  rejectTransaction,
+  toBillingTxStatus,
+  toBillingTxView,
+  toLicenseView,
+  toPlanAdminView,
+  updatePlan,
+  type BillingTxRow,
+} from './admin-data';
+import type { SqlExecutor } from './billing';
+
+const PLAN_ID = 'growth';
+const LICENSE_ID = '2b1c9f2e-6f0a-4c3d-9b1a-7e5d4c3b2a19';
+const TX_ID = '7a6b5c4d-3e2f-4180-9a7b-6c5d4e3f2a1b';
+const ACTOR_ID = '0f1e2d3c-4b5a-4978-8675-64534231201f';
+
+describe('parseUsd', () => {
+  it('принимает число и строку, срезает пробелы', () => {
+    expect(parseUsd('49')).toBe('49');
+    expect(parseUsd(' 49.00 ')).toBe('49.00');
+    expect(parseUsd(48.98)).toBe('48.98');
+    expect(parseUsd(0)).toBe('0');
+  });
+
+  it('отрицательное, дробь тоньше цента, мусор и потолок за колонкой — null', () => {
+    expect(parseUsd('-1')).toBeNull();
+    expect(parseUsd('49.005')).toBeNull();
+    expect(parseUsd('free')).toBeNull();
+    expect(parseUsd('100000000')).toBeNull();
+    expect(parseUsd(true)).toBeNull();
+    expect(parseUsd(null)).toBeNull();
+  });
+});
+
+describe('parseNonNegativeInt и parsePeriodEnd', () => {
+  it('ноль и целые проходят, минус и дробь — нет', () => {
+    expect(parseNonNegativeInt(0)).toBe(0);
+    expect(parseNonNegativeInt('30')).toBe(30);
+    expect(parseNonNegativeInt(-1)).toBeNull();
+    expect(parseNonNegativeInt('1.5')).toBeNull();
+    expect(parseNonNegativeInt(null)).toBeNull();
+  });
+
+  it('дата конца периода: ISO и epoch-секунды → ISO, мусор → null', () => {
+    expect(parsePeriodEnd('2026-12-01T00:00:00.000Z')).toBe('2026-12-01T00:00:00.000Z');
+    expect(parsePeriodEnd('2026-12-01')).toBe('2026-12-01T00:00:00.000Z');
+    expect(parsePeriodEnd(1764547200)).toBe('2025-12-01T00:00:00.000Z');
+    expect(parsePeriodEnd('вчера')).toBeNull();
+    expect(parsePeriodEnd(null)).toBeNull();
+    expect(parsePeriodEnd('')).toBeNull();
+  });
+});
+
+describe('parsePlanPatch', () => {
+  it('меняет только присланные поля, остальные оставляет null', () => {
+    const parsed = parsePlanPatch({ priceUsd: '59', isActive: false });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    expect(parsed.value).toEqual({
+      priceUsd: '59',
+      budgetUsd: null,
+      creditsPerPeriod: null,
+      maxProjects: null,
+      isActive: false,
+    });
+  });
+
+  it('пустое тело и не-объект — отказ', () => {
+    expect(parsePlanPatch({})).toEqual({ ok: false, error: 'body' });
+    expect(parsePlanPatch([])).toEqual({ ok: false, error: 'body' });
+    expect(parsePlanPatch(null)).toEqual({ ok: false, error: 'body' });
+  });
+
+  it('битое значение называется полем, чтобы оператор чинил конкретное место', () => {
+    expect(parsePlanPatch({ priceUsd: '-5' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'priceUsd',
+    });
+    expect(parsePlanPatch({ creditsPerPeriod: -1 })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'creditsPerPeriod',
+    });
+    expect(parsePlanPatch({ maxProjects: 'много' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'maxProjects',
+    });
+    expect(parsePlanPatch({ isActive: 'yes' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'isActive',
+    });
+  });
+
+  it('null в поле означает «не присылали», а не «сбросить»', () => {
+    const parsed = parsePlanPatch({ budgetUsd: null, maxProjects: 3 });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    expect(parsed.value.budgetUsd).toBeNull();
+    expect(parsed.value.maxProjects).toBe(3);
+  });
+});
+
+describe('parseLicenseCommand', () => {
+  const valid = {
+    accountId: ACCOUNT_ID,
+    planId: PLAN_ID,
+    periodEnd: '2026-12-01T00:00:00.000Z',
+  };
+
+  it('полное тело проходит, reference срезается', () => {
+    const parsed = parseLicenseCommand({ ...valid, reference: ' invoice-77 ' });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    expect(parsed.value.reference).toBe('invoice-77');
+  });
+
+  it('reference необязателен: не прислали — null', () => {
+    const parsed = parseLicenseCommand(valid);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    expect(parsed.value.reference).toBeNull();
+  });
+
+  it('битый accountId отличается от битых planId и periodEnd', () => {
+    expect(parseLicenseCommand({ ...valid, accountId: 'nope' })).toEqual({
+      ok: false,
+      error: 'accountId',
+    });
+    expect(parseLicenseCommand({ ...valid, planId: 'не план' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'planId',
+    });
+    expect(parseLicenseCommand({ ...valid, periodEnd: 'завтра' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'periodEnd',
+    });
+  });
+
+  it('пустой или слишком длинный reference — отказ: это номер, а не сочинение', () => {
+    expect(parseLicenseCommand({ ...valid, reference: '   ' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'reference',
+    });
+    expect(parseLicenseCommand({ ...valid, reference: 'x'.repeat(251) })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'reference',
+    });
+  });
+});
+
+describe('parseLicensePeriodPatch', () => {
+  it('принимает periodEnd и currentPeriodEnd — имя оператор копирует из таблицы', () => {
+    expect(parseLicensePeriodPatch({ periodEnd: '2027-01-15' })).toEqual({
+      ok: true,
+      value: { periodEnd: '2027-01-15T00:00:00.000Z' },
+    });
+    expect(parseLicensePeriodPatch({ currentPeriodEnd: '2027-01-15' })).toEqual({
+      ok: true,
+      value: { periodEnd: '2027-01-15T00:00:00.000Z' },
+    });
+  });
+
+  it('без даты — отказ: молча сдвинуть период нельзя', () => {
+    expect(parseLicensePeriodPatch({})).toEqual({ ok: false, error: 'body', field: 'periodEnd' });
+    expect(parseLicensePeriodPatch({ periodEnd: '—' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'periodEnd',
+    });
+  });
+});
+
+describe('parseTransactionCommand', () => {
+  it('credits: сумма обязательна, ненулевая и со знаком', () => {
+    expect(parseTransactionCommand({ accountId: ACCOUNT_ID, kind: 'credits' })).toEqual({
+      ok: false,
+      error: 'delta',
+      field: 'credits',
+    });
+    expect(parseTransactionCommand({ accountId: ACCOUNT_ID, kind: 'credits', credits: 0 })).toEqual({
+      ok: false,
+      error: 'delta',
+      field: 'credits',
+    });
+    const minus = parseTransactionCommand({ accountId: ACCOUNT_ID, kind: 'credits', credits: -5 });
+    expect(minus.ok).toBe(true);
+    if (!minus.ok) {
+      return;
+    }
+    expect(minus.value.credits).toBe(-5);
+  });
+
+  it('plan: обязателен planId, credits можно не присылать', () => {
+    expect(parseTransactionCommand({ accountId: ACCOUNT_ID, kind: 'plan' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'planId',
+    });
+    const parsed = parseTransactionCommand({ accountId: ACCOUNT_ID, kind: 'plan', planId: PLAN_ID });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    expect(parsed.value.planId).toBe(PLAN_ID);
+    expect(parsed.value.credits).toBeNull();
+  });
+
+  it('вид вне схемы, битые деньги и слишком длинная причина — отказ с полем', () => {
+    expect(parseTransactionCommand({ accountId: ACCOUNT_ID, kind: 'refund' })).toEqual({
+      ok: false,
+      error: 'body',
+      field: 'kind',
+    });
+    expect(
+      parseTransactionCommand({
+        accountId: ACCOUNT_ID,
+        kind: 'credits',
+        credits: 10,
+        amountUsd: '-1',
+      }),
+    ).toEqual({ ok: false, error: 'body', field: 'amountUsd' });
+    expect(
+      parseTransactionCommand({
+        accountId: ACCOUNT_ID,
+        kind: 'credits',
+        credits: 10,
+        reason: 'x'.repeat(251),
+      }),
+    ).toEqual({ ok: false, error: 'body', field: 'reason' });
+  });
+
+  it('сумма кредита свыше лимита админки не проходит', () => {
+    expect(
+      parseTransactionCommand({ accountId: ACCOUNT_ID, kind: 'credits', credits: 1_000_000 }),
+    ).toEqual({ ok: false, error: 'delta', field: 'credits' });
+  });
+});
+
+describe('parseRejectCommand и errorBodyOf', () => {
+  it('причина нужна: без неё отказ ничего не объясняет', () => {
+    expect(parseRejectCommand({ reason: 'платёж отозван банком' })).toEqual({
+      ok: true,
+      value: { reason: 'платёж отозван банком' },
+    });
+    expect(parseRejectCommand({})).toEqual({ ok: false, error: 'reason' });
+    expect(parseRejectCommand({ reason: '  ' })).toEqual({ ok: false, error: 'reason' });
+  });
+
+  it('errorBodyOf добавляет поле, только если оно известно', () => {
+    expect(errorBodyOf({ error: 'body' })).toEqual({ error: 'body' });
+    expect(errorBodyOf({ error: 'body', field: 'periodEnd' })).toEqual({
+      error: 'body',
+      field: 'periodEnd',
+    });
+  });
+});
+
+describe('чтение строк БД', () => {
+  it('тариф: строки numeric становятся числами и нормализованными строками', () => {
+    const view = toPlanAdminView({
+      id: PLAN_ID,
+      name: 'Growth',
+      price_usd: '49.00',
+      budget_usd: '48.988',
+      credits_per_period: '30',
+      max_projects: '5',
+      is_active: true,
+    });
+    expect(view.priceUsd).toBe('49');
+    expect(view.budgetUsd).toBe('48.988');
+    expect(view.creditsPerPeriod).toBe(30);
+    expect(view.maxProjects).toBe(5);
+    expect(view.isActive).toBe(true);
+  });
+
+  it('лицензия: снимки и дата читаются из строки подписки', () => {
+    const view = toLicenseView({
+      id: LICENSE_ID,
+      account_id: ACCOUNT_ID,
+      provider: 'manual',
+      provider_ref: 'invoice-77',
+      plan_id: PLAN_ID,
+      status: 'active',
+      current_period_end: new Date('2026-12-01T00:00:00.000Z'),
+      credits_snapshot: '30',
+      budget_snapshot: '49.00',
+    });
+    expect(view.provider).toBe('manual');
+    expect(view.currentPeriodEnd).toBe('2026-12-01T00:00:00.000Z');
+    expect(view.creditsSnapshot).toBe(30);
+    expect(view.budgetSnapshot).toBe('49');
+  });
+
+  it('транзакция: null в деньгах остаётся null, моменты — ISO или пустая строка', () => {
+    const view = toBillingTxView(txRow({ credits: null, amount_usd: null, period_end: null }));
+    expect(view.credits).toBeNull();
+    expect(view.amountUsd).toBeNull();
+    expect(view.periodEnd).toBe('');
+    expect(view.completedAt).toBe('');
+    expect(view.status).toBe('pending');
+    expect(view.source).toBe('manual');
+  });
+
+  it('незнакомые статус и вид читаются безопасно: pending и credits', () => {
+    expect(toBillingTxStatus('confirmed')).toBe('pending');
+    expect(toBillingTxStatus('duplicate')).toBe('duplicate');
+    const view = toBillingTxView(txRow({ kind: 'refund', status: 'confirmed' }));
+    expect(view.kind).toBe('credits');
+    expect(view.status).toBe('pending');
+  });
+});
+
+describe('основание кредита и provider_ref ручной транзакции', () => {
+  it('плюс — выдача, минус и ноль — корректировка', () => {
+    expect(creditReasonForDelta(30)).toBe('grant');
+    expect(creditReasonForDelta(-30)).toBe('adjust');
+    expect(creditReasonForDelta(0)).toBe('adjust');
+  });
+
+  it('ref выводится из id транзакции: повтор упирается в уникальный индекс', () => {
+    expect(manualProviderRef(TX_ID)).toBe(`manual_tx_${TX_ID}`);
+  });
+});
+
+// ── Заглушка базы для команд применения ───────────────────────────────────────
+
+interface SqlCall {
+  readonly text: string;
+  readonly values: readonly unknown[];
+}
+
+type Responder = (text: string, values: readonly unknown[]) => unknown[];
+
+function renderSql(strings: TemplateStringsArray): string {
+  return strings.raw.join('$?');
+}
+
+function createFakeSql(respond: Responder): { calls: SqlCall[]; sql: SqlExecutor } {
+  const calls: SqlCall[] = [];
+  const sql = ((strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
+    const text = renderSql(strings);
+    calls.push({ text, values });
+    return Promise.resolve(respond(text, values));
+  }) as SqlExecutor;
+  sql.begin = <T>(handler: (tx: SqlExecutor) => Promise<T>): Promise<T> => handler(sql);
+  return { calls, sql };
+}
+
+const hasCall = (calls: readonly SqlCall[], needle: string): boolean =>
+  calls.some((call) => call.text.includes(needle));
+
+function txRow(patch: Partial<BillingTxRow> = {}): BillingTxRow {
+  return {
+    id: TX_ID,
+    account_id: ACCOUNT_ID,
+    kind: 'credits',
+    plan_id: null,
+    credits: 10,
+    amount_usd: '10.00',
+    period_end: null,
+    external_id: null,
+    provider_ref: null,
+    status: 'pending',
+    source: 'manual',
+    reason: null,
+    created_at: new Date('2026-11-20T10:00:00.000Z'),
+    completed_at: null,
+    ...patch,
+  };
+}
+
+const planRow = {
+  id: PLAN_ID,
+  name: 'Growth',
+  price_usd: '49.00',
+  budget_usd: '49.00',
+  credits_per_period: 30,
+  max_projects: 5,
+  is_active: true,
+};
+
+describe('updatePlan', () => {
+  it('один запрос с COALESCE и строка аудита', async () => {
+    const { calls, sql } = createFakeSql((text) =>
+      text.includes('UPDATE plans') ? [{ ...planRow, price_usd: '59.00' }] : [],
+    );
+
+    const result = await updatePlan(
+      sql,
+      PLAN_ID,
+      { priceUsd: '59', budgetUsd: null, creditsPerPeriod: null, maxProjects: null, isActive: null },
+      ACTOR_ID,
+    );
+
+    expect(result.kind).toBe('applied');
+    if (result.kind !== 'applied') {
+      return;
+    }
+    expect(result.plan.priceUsd).toBe('59');
+    expect(hasCall(calls, 'COALESCE')).toBe(true);
+    expect(hasCall(calls, 'INSERT INTO admin_actions')).toBe(true);
+    const audit = calls.find((call) => call.text.includes('INSERT INTO admin_actions'));
+    expect(audit?.values).toContain('plan.update');
+    expect(audit?.values).toContain(PLAN_ID);
+  });
+
+  it('плана нет — notFound и ни одной строки аудита', async () => {
+    const { calls, sql } = createFakeSql(() => []);
+    const result = await updatePlan(
+      sql,
+      'ghost',
+      { priceUsd: '59', budgetUsd: null, creditsPerPeriod: null, maxProjects: null, isActive: null },
+      ACTOR_ID,
+    );
+
+    expect(result).toEqual({ kind: 'notFound' });
+    expect(hasCall(calls, 'INSERT INTO admin_actions')).toBe(false);
+  });
+});
+
+describe('issueLicense', () => {
+  const command = {
+    accountId: ACCOUNT_ID,
+    planId: PLAN_ID,
+    periodEnd: '2026-12-01T00:00:00.000Z',
+    reference: 'invoice-77',
+  };
+
+  it('выдача: подписка manual, кредиты в accounts, журнал и транзакция completed', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM plans')) {
+        return [planRow];
+      }
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 5 }];
+      }
+      if (text.includes('INSERT INTO subscriptions')) {
+        return [{ id: LICENSE_ID, inserted: true }];
+      }
+      if (text.includes('INSERT INTO billing_transactions')) {
+        return [txRow({ kind: 'plan', plan_id: PLAN_ID, credits: 30, status: 'completed' })];
+      }
+      return [];
+    });
+
+    const result = await issueLicense(sql, command, ACTOR_ID);
+
+    expect(result.kind).toBe('issued');
+    if (result.kind !== 'issued') {
+      return;
+    }
+    expect(result.credits).toBe(30);
+    expect(result.balance).toBe(35);
+    expect(result.subscription.provider).toBe('manual');
+    expect(result.subscription.providerRef).toBe('invoice-77');
+    expect(result.subscription.creditsSnapshot).toBe(30);
+    expect(result.subscription.budgetSnapshot).toBe('49');
+    expect(result.transaction.status).toBe('completed');
+
+    expect(hasCall(calls, "'manual'")).toBe(true);
+    expect(hasCall(calls, "INSERT INTO credit_transactions")).toBe(true);
+    const creditInsert = calls.find((call) =>
+      call.text.includes('INSERT INTO credit_transactions'),
+    );
+    expect(creditInsert?.values).toEqual([ACCOUNT_ID, 30]);
+    expect(hasCall(calls, 'INSERT INTO admin_actions')).toBe(true);
+  });
+
+  it('тот же reference — duplicate без начисления кредитов', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM plans')) {
+        return [planRow];
+      }
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 5 }];
+      }
+      if (text.includes('INSERT INTO subscriptions')) {
+        return [{ id: LICENSE_ID, inserted: false }];
+      }
+      return [];
+    });
+
+    const result = await issueLicense(sql, command, ACTOR_ID);
+
+    expect(result).toEqual({ kind: 'duplicate', providerRef: 'invoice-77' });
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+    expect(hasCall(calls, 'INSERT INTO credit_transactions')).toBe(false);
+    expect(hasCall(calls, 'INSERT INTO billing_transactions')).toBe(false);
+  });
+
+  it('плана или аккаунта нет — отказ до всякой записи', async () => {
+    const noPlan = createFakeSql((text) =>
+      text.includes('FROM accounts') ? [{ credits: 0 }] : [],
+    );
+    expect(await issueLicense(noPlan.sql, command, ACTOR_ID)).toEqual({ kind: 'planNotFound' });
+    expect(noPlan.calls.some((call) => call.text.startsWith('INSERT'))).toBe(false);
+
+    const noAccount = createFakeSql((text) => (text.includes('FROM plans') ? [planRow] : []));
+    expect(await issueLicense(noAccount.sql, command, ACTOR_ID)).toEqual({ kind: 'noAccount' });
+    expect(hasCall(noAccount.calls, 'INSERT INTO subscriptions')).toBe(false);
+  });
+});
+
+describe('moveLicensePeriod', () => {
+  it('меняет только дату и пишет аудит со старой датой', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('SELECT id, current_period_end FROM subscriptions')) {
+        return [{ id: LICENSE_ID, current_period_end: new Date('2026-12-01T00:00:00.000Z') }];
+      }
+      if (text.includes('UPDATE subscriptions')) {
+        return [
+          {
+            id: LICENSE_ID,
+            account_id: ACCOUNT_ID,
+            provider: 'manual',
+            provider_ref: 'invoice-77',
+            plan_id: PLAN_ID,
+            status: 'active',
+            current_period_end: new Date('2027-01-15T00:00:00.000Z'),
+            credits_snapshot: 30,
+            budget_snapshot: '49.00',
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await moveLicensePeriod(sql, LICENSE_ID, '2027-01-15T00:00:00.000Z', ACTOR_ID);
+
+    expect(result.kind).toBe('applied');
+    if (result.kind !== 'applied') {
+      return;
+    }
+    expect(result.subscription.currentPeriodEnd).toBe('2027-01-15T00:00:00.000Z');
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+    expect(hasCall(calls, 'INSERT INTO credit_transactions')).toBe(false);
+    const audit = calls.find((call) => call.text.includes('INSERT INTO admin_actions'));
+    expect(audit?.values).toContain('license.period_move');
+  });
+
+  it('лицензии нет — notFound и ни одного UPDATE', async () => {
+    const { calls, sql } = createFakeSql(() => []);
+    const result = await moveLicensePeriod(sql, LICENSE_ID, '2027-01-15T00:00:00.000Z', ACTOR_ID);
+
+    expect(result).toEqual({ kind: 'notFound' });
+    expect(hasCall(calls, 'UPDATE subscriptions')).toBe(false);
+  });
+});
+
+describe('createPendingTransaction', () => {
+  it('заявка создаётся в pending с автором и аудитом', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM accounts')) {
+        return [{ id: ACCOUNT_ID }];
+      }
+      if (text.includes('INSERT INTO billing_transactions')) {
+        return [txRow()];
+      }
+      return [];
+    });
+
+    const result = await createPendingTransaction(
+      sql,
+      {
+        accountId: ACCOUNT_ID,
+        kind: 'credits',
+        planId: null,
+        credits: 10,
+        amountUsd: '10',
+        periodEnd: null,
+        reason: 'зависший платёж',
+      },
+      ACTOR_ID,
+    );
+
+    expect(result.kind).toBe('created');
+    const insert = calls.find((call) => call.text.includes('INSERT INTO billing_transactions'));
+    expect(insert?.text).toContain("'pending'");
+    expect(insert?.text).toContain("'manual'");
+    expect(insert?.values).toContain(ACCOUNT_ID);
+    expect(insert?.values).toContain(10);
+    expect(hasCall(calls, 'INSERT INTO admin_actions')).toBe(true);
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+  });
+
+  it('аккаунта или плана нет — отказ, строки нет', async () => {
+    const noAccount = createFakeSql(() => []);
+    const missing = await createPendingTransaction(
+      noAccount.sql,
+      {
+        accountId: ACCOUNT_ID,
+        kind: 'credits',
+        planId: null,
+        credits: 10,
+        amountUsd: null,
+        periodEnd: null,
+        reason: null,
+      },
+      ACTOR_ID,
+    );
+    expect(missing).toEqual({ kind: 'noAccount' });
+    expect(noAccount.calls.some((call) => call.text.startsWith('INSERT'))).toBe(false);
+
+    const noPlan = createFakeSql((text) =>
+      text.includes('FROM accounts') ? [{ id: ACCOUNT_ID }] : [],
+    );
+    const result = await createPendingTransaction(
+      noPlan.sql,
+      {
+        accountId: ACCOUNT_ID,
+        kind: 'plan',
+        planId: PLAN_ID,
+        credits: null,
+        amountUsd: null,
+        periodEnd: null,
+        reason: null,
+      },
+      ACTOR_ID,
+    );
+    expect(result).toEqual({ kind: 'planNotFound' });
+    expect(hasCall(noPlan.calls, 'INSERT INTO billing_transactions')).toBe(false);
+  });
+});
+
+describe('confirmTransaction', () => {
+  it('credits-заявка: баланс, журнал кредита и строка закрыта completed', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM billing_transactions')) {
+        return [txRow()];
+      }
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 5 }];
+      }
+      if (text.includes('UPDATE billing_transactions')) {
+        return [txRow({ status: 'completed' })];
+      }
+      return [];
+    });
+
+    const result = await confirmTransaction(sql, TX_ID, ACTOR_ID);
+
+    expect(result.kind).toBe('applied');
+    if (result.kind !== 'applied') {
+      return;
+    }
+    expect(result.balance).toBe(15);
+    expect(result.transaction.status).toBe('completed');
+    expect(hasCall(calls, 'FOR UPDATE')).toBe(true);
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(true);
+    const creditInsert = calls.find((call) =>
+      call.text.includes('INSERT INTO credit_transactions'),
+    );
+    expect(creditInsert?.values).toEqual([ACCOUNT_ID, 10, 'grant']);
+    expect(hasCall(calls, 'INSERT INTO subscriptions')).toBe(false);
+  });
+
+  it('plan-заявка: лицензия по manual_tx_<id>, кредиты по тарифу, amount из плана', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM billing_transactions')) {
+        return [txRow({ kind: 'plan', plan_id: PLAN_ID, credits: null, amount_usd: null })];
+      }
+      if (text.includes('FROM plans')) {
+        return [planRow];
+      }
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 0 }];
+      }
+      if (text.includes('INSERT INTO subscriptions')) {
+        return [{ current_period_end: new Date('2026-12-29T10:00:00.000Z'), inserted: true }];
+      }
+      if (text.includes('UPDATE billing_transactions')) {
+        return [txRow({ kind: 'plan', plan_id: PLAN_ID, credits: 30, status: 'completed' })];
+      }
+      return [];
+    });
+
+    const result = await confirmTransaction(sql, TX_ID, ACTOR_ID);
+
+    expect(result.kind).toBe('applied');
+    if (result.kind !== 'applied') {
+      return;
+    }
+    expect(result.balance).toBe(30);
+    const insert = calls.find((call) => call.text.includes('INSERT INTO subscriptions'));
+    expect(insert?.values).toContain(`manual_tx_${TX_ID}`);
+    expect(insert?.values).toContain(30);
+    expect(hasCall(calls, "INSERT INTO credit_transactions")).toBe(true);
+  });
+
+  it('повторный confirm выданной транзакции ничего не начисляет', async () => {
+    const { calls, sql } = createFakeSql((text) =>
+      text.includes('FROM billing_transactions') ? [txRow({ status: 'completed' })] : [],
+    );
+
+    const result = await confirmTransaction(sql, TX_ID, ACTOR_ID);
+
+    expect(result.kind).toBe('settled');
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+    expect(hasCall(calls, 'INSERT INTO credit_transactions')).toBe(false);
+    expect(hasCall(calls, 'INSERT INTO admin_actions')).toBe(false);
+  });
+
+  it('подписка уже создана (конкурс) — settled без начисления', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM billing_transactions')) {
+        return [txRow({ kind: 'plan', plan_id: PLAN_ID, credits: null })];
+      }
+      if (text.includes('FROM plans')) {
+        return [planRow];
+      }
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 0 }];
+      }
+      if (text.includes('INSERT INTO subscriptions')) {
+        return [{ current_period_end: new Date('2026-12-29T10:00:00.000Z'), inserted: false }];
+      }
+      return [];
+    });
+
+    const result = await confirmTransaction(sql, TX_ID, ACTOR_ID);
+
+    expect(result.kind).toBe('settled');
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+  });
+
+  it('отказанную транзакцию подтвердить нельзя', async () => {
+    const { calls, sql } = createFakeSql((text) =>
+      text.includes('FROM billing_transactions') ? [txRow({ status: 'rejected' })] : [],
+    );
+
+    const result = await confirmTransaction(sql, TX_ID, ACTOR_ID);
+
+    expect(result.kind).toBe('refused');
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+  });
+
+  it('в заявке нет суммы — noCredits, баланс не тронут', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM billing_transactions')) {
+        return [txRow({ credits: null })];
+      }
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 5 }];
+      }
+      return [];
+    });
+
+    const result = await confirmTransaction(sql, TX_ID, ACTOR_ID);
+
+    expect(result.kind).toBe('noCredits');
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+  });
+
+  it('у заявки нет аккаунта (непривязанный webhook) — noAccount', async () => {
+    const { sql } = createFakeSql((text) =>
+      text.includes('FROM billing_transactions') ? [txRow({ account_id: null })] : [],
+    );
+
+    expect(await confirmTransaction(sql, TX_ID, ACTOR_ID)).toMatchObject({ kind: 'noAccount' });
+  });
+
+  it('списание уводит баланс в минус — insufficient, без записей', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM billing_transactions')) {
+        return [txRow({ credits: -50 })];
+      }
+      if (text.includes('FROM accounts')) {
+        return [{ credits: 20 }];
+      }
+      return [];
+    });
+
+    const result = await confirmTransaction(sql, TX_ID, ACTOR_ID);
+
+    expect(result).toMatchObject({ kind: 'insufficient', balance: 20 });
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+    expect(hasCall(calls, 'INSERT INTO credit_transactions')).toBe(false);
+  });
+
+  it('транзакции нет — notFound', async () => {
+    const { sql } = createFakeSql(() => []);
+    expect(await confirmTransaction(sql, TX_ID, ACTOR_ID)).toEqual({ kind: 'notFound' });
+  });
+});
+
+describe('rejectTransaction', () => {
+  it('pending отклоняется с причиной и аудитом', async () => {
+    const { calls, sql } = createFakeSql((text) => {
+      if (text.includes('FROM billing_transactions')) {
+        return [txRow()];
+      }
+      if (text.includes('UPDATE billing_transactions')) {
+        return [txRow({ status: 'rejected', reason: 'платёж отозван' })];
+      }
+      return [];
+    });
+
+    const result = await rejectTransaction(sql, TX_ID, 'платёж отозван', ACTOR_ID);
+
+    expect(result.kind).toBe('applied');
+    if (result.kind !== 'applied') {
+      return;
+    }
+    expect(result.transaction.status).toBe('rejected');
+    expect(result.transaction.reason).toBe('платёж отозван');
+    expect(hasCall(calls, "SET status = 'rejected'")).toBe(true);
+    expect(hasCall(calls, 'UPDATE accounts')).toBe(false);
+    expect(hasCall(calls, 'INSERT INTO admin_actions')).toBe(true);
+  });
+
+  it('выданное отказом не откатить — refused', async () => {
+    const { calls, sql } = createFakeSql((text) =>
+      text.includes('FROM billing_transactions') ? [txRow({ status: 'completed' })] : [],
+    );
+
+    const result = await rejectTransaction(sql, TX_ID, 'опоздал', ACTOR_ID);
+
+    expect(result.kind).toBe('refused');
+    expect(hasCall(calls, "SET status = 'rejected'")).toBe(false);
+  });
+
+  it('повторный отказ уже отклонённой — settled', async () => {
+    const { calls, sql } = createFakeSql((text) =>
+      text.includes('FROM billing_transactions') ? [txRow({ status: 'rejected' })] : [],
+    );
+
+    const result = await rejectTransaction(sql, TX_ID, 'ещё раз', ACTOR_ID);
+
+    expect(result.kind).toBe('settled');
+    expect(hasCall(calls, 'INSERT INTO admin_actions')).toBe(false);
+  });
+});

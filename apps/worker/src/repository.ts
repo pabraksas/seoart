@@ -56,6 +56,26 @@ export interface DueProject {
   readonly nextRunAt: Date | null;
 }
 
+/**
+ * Проект без планового слота, который автопланирование должно вооружить первым
+ * запуском: `projects.next_run_at IS NULL`.
+ *
+ * `autoSchedule` приезжает из базы и в диспетчерской проверке, и в SQL-фильтре.
+ * Намеренно дважды: фильтр — чтобы не тянуть лишние строки, проверка в коде —
+ * чтобы правило «выключенное автопланирование слот не ставит» было видно и
+ * проверялось тестом без живой базы.
+ */
+export interface UnslottedProject {
+  readonly id: string;
+  readonly name: string;
+  readonly postsPerWeek: number;
+  readonly preferredWeekday: number | null;
+  readonly preferredHour: number | null;
+  readonly timezone: string;
+  /** `projects.auto_schedule`: разрешено ли планировщику самому назначать слоты. */
+  readonly autoSchedule: boolean;
+}
+
 /** Идея, взятая планировщиком в работу. */
 export interface PlannedIdea {
   readonly id: string;
@@ -223,6 +243,21 @@ export interface GenerationRepository {
 /** Всё, что нужно планировщику за один тик. */
 export interface SchedulerRepository {
   dueProjects(at: Date, limit: number): Promise<DueProject[]>;
+  /**
+   * Проекты с `auto_schedule = true` и `next_run_at IS NULL`: их планировщик
+   * ещё не видел, потому что `dueProjects` берёт только наступившие слоты.
+   * Порядок — по времени создания, чтобы новый проект не ждал своей очереди
+   * за тысячей старых.
+   */
+  unslottedProjects(limit: number): Promise<UnslottedProject[]>;
+  /**
+   * Поставить первый слот, только если его всё ещё нет.
+   *
+   * Условие `next_run_at IS NULL` в `UPDATE` — это гонка с кнопкой «Generate
+   * now» и с вторым экземпляром планировщика: кто первый записал слот, тот его
+   * и поставил. `false` значит «слот уже есть чужой, не перезаписываем».
+   */
+  setFirstRunAt(projectId: string, nextRunAt: Date): Promise<boolean>;
   /**
    * Headline проекта, назначенный статьёй к моменту тика: `planned`,
    * статья ещё не привязана, `scheduled_for` пуст или уже наступил.
@@ -790,6 +825,62 @@ export function createRepository(db: Db): Repository {
   }
 
   /**
+   * Проекты, у которых слота ещё нет (`next_run_at IS NULL`) и включено
+   * автопланирование.
+   *
+   * `auto_schedule` читаем в выборке, а не только в `WHERE`: планировщик
+   * проверяет флаг ещё раз, и тест может доказать «выключенный флаг — слота
+   * нет», не поднимая базу.
+   */
+  async function unslottedProjects(limit: number): Promise<UnslottedProject[]> {
+    const safeLimit = Math.max(1, Math.trunc(limit));
+    const rows: Array<Record<string, unknown>> = await sql`
+      SELECT
+        id,
+        name,
+        posts_per_week,
+        preferred_weekday,
+        preferred_hour,
+        timezone,
+        auto_schedule
+      FROM projects
+      WHERE auto_schedule = TRUE AND next_run_at IS NULL
+      ORDER BY created_at ASC
+      LIMIT ${safeLimit}
+    `;
+    return rows.map((row) => ({
+      id: String(row['id']),
+      name: String(row['name']),
+      postsPerWeek: toInt(row['posts_per_week'], 1),
+      preferredWeekday:
+        row['preferred_weekday'] === null || row['preferred_weekday'] === undefined
+          ? null
+          : toInt(row['preferred_weekday'], 0),
+      preferredHour:
+        row['preferred_hour'] === null || row['preferred_hour'] === undefined
+          ? null
+          : toInt(row['preferred_hour'], 0),
+      timezone: String(row['timezone'] ?? 'UTC'),
+      autoSchedule: row['auto_schedule'] === true,
+    }));
+  }
+
+  /**
+   * Первый слот проекта. Условие `next_run_at IS NULL` в `UPDATE` — единственная
+   * защита от перезаписи: ручной «Generate now» пишет `next_run_at = NOW()`
+   * своим запросом, и если он успел раньше, здесь обновление не задевает строк.
+   */
+  async function setFirstRunAt(projectId: string, nextRunAt: Date): Promise<boolean> {
+    const rows: Array<Record<string, unknown>> = await sql`
+      UPDATE projects
+      SET next_run_at = ${toIso(nextRunAt)}, updated_at = NOW()
+      WHERE id = ${projectId} AND next_run_at IS NULL
+      RETURNING id
+    `;
+    return rows.length > 0;
+  }
+
+  /**
    * Ближайший headline проекта, которому наступило время стать статьёй.
    *
    * Headline приоритетнее идей (см. `scheduler.ts`): клиент назначил
@@ -1149,6 +1240,8 @@ export function createRepository(db: Db): Repository {
     markFailed,
     refundCredit,
     dueProjects,
+    unslottedProjects,
+    setFirstRunAt,
     nextPlannedHeadline,
     nextPlannedIdea,
     takenSlugs,

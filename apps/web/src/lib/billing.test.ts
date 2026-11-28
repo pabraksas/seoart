@@ -490,6 +490,62 @@ function webhookEvent(patch: Partial<BillingWebhookEvent> = {}): BillingWebhookE
   };
 }
 
+const SUBSCRIPTION_ROW = {
+  provider: 'stripe',
+  status: 'active',
+  plan_id: 'starter',
+  current_period_end: new Date('2026-12-01T00:00:00.000Z'),
+  credits_snapshot: 30,
+};
+
+/**
+ * Настройка заглушки: какие строки возвращает каждый из запросов применения
+ * события. Разбор по подстроке намеренно «от частного к общему»: сначала книга
+ * транзакций, потом подписки и планы, и только потом `accounts` — иначе
+ * `FOR UPDATE` в запросе баланса подсовывал бы строки не тому запросу.
+ */
+interface FakeDb {
+  /** Аккаунт из `metadata.account_id` жив. */
+  readonly account?: boolean;
+  /** Аккаунт найден по подписке провайдера (metadata при этом мёртв). */
+  readonly ownerBySubscription?: boolean;
+  /** Найденная подписка (по `provider_ref`) — иначе её нет. */
+  readonly subscription?: Record<string, unknown>;
+  /** Строка плана. */
+  readonly plan?: Record<string, unknown>;
+  /** Баланс кредита на момент блокировки. */
+  readonly credits?: number;
+  /** Уже записанная строка этого события в книге транзакций. */
+  readonly prior?: { id: string; status: string };
+}
+
+function fakeDb(spec: FakeDb): Responder {
+  return (text: string): unknown[] => {
+    if (text.includes('FROM billing_transactions')) {
+      return spec.prior === undefined ? [] : [spec.prior];
+    }
+    if (text.includes('SELECT account_id FROM subscriptions')) {
+      return spec.ownerBySubscription === true ? [{ account_id: ACCOUNT_ID }] : [];
+    }
+    if (text.includes('FROM subscriptions')) {
+      return spec.subscription === undefined ? [] : [spec.subscription];
+    }
+    if (text.includes('FROM plans')) {
+      return spec.plan === undefined ? [] : [spec.plan];
+    }
+    if (text.includes('FROM accounts WHERE id')) {
+      if (text.includes('FOR UPDATE')) {
+        return [{ credits: spec.credits ?? 0 }];
+      }
+      return spec.account === true ? [{ id: ACCOUNT_ID }] : [];
+    }
+    return [];
+  };
+}
+
+const insertOf = (calls: readonly SqlCall[], table: string): SqlCall | undefined =>
+  calls.find((call) => call.text.includes(`INSERT INTO ${table}`));
+
 describe('applyBillingEvent', () => {
   it('чужое событие — игнор, база не тронута', async () => {
     const { calls, sql } = createFakeSql(() => []);
@@ -509,22 +565,31 @@ describe('applyBillingEvent', () => {
     expect(has(calls, 'UPDATE accounts')).toBe(false);
   });
 
+  it('непривязанное событие остаётся в книге как pending', async () => {
+    const { calls, sql } = createFakeSql(() => []);
+    await applyBillingEvent(sql, webhookEvent());
+
+    const insert = insertOf(calls, 'billing_transactions');
+    expect(insert).toBeDefined();
+    expect(insert?.text).toContain('ON CONFLICT (external_id) DO NOTHING');
+    expect(insert?.text).toContain("'plan'");
+    expect(insert?.text).toContain("'webhook'");
+    // account_id, plan_id, credits, period_end, external_id, provider_ref, status
+    expect(insert?.values).toEqual([
+      null,
+      'starter',
+      null,
+      '2026-12-01T00:00:00.000Z',
+      'evt_1',
+      'sub_1',
+      'pending',
+    ]);
+  });
+
   it('оплата нового тарифа: upsert подписки, кредиты из плана, строка журнала', async () => {
-    const { calls, sql } = createFakeSql((text) => {
-      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
-        return [{ id: ACCOUNT_ID }];
-      }
-      if (text.includes('FROM subscriptions')) {
-        return [];
-      }
-      if (text.includes('FROM plans')) {
-        return [planRows[1]];
-      }
-      if (text.includes('FOR UPDATE')) {
-        return [{ credits: 4 }];
-      }
-      return [];
-    });
+    const { calls, sql } = createFakeSql(
+      fakeDb({ account: true, plan: planRows[1], credits: 4 }),
+    );
 
     const result = await applyBillingEvent(sql, webhookEvent());
 
@@ -533,62 +598,92 @@ describe('applyBillingEvent', () => {
     expect(has(calls, 'ON CONFLICT (provider_ref)')).toBe(true);
     expect(has(calls, 'FOR UPDATE')).toBe(true);
     expect(has(calls, 'UPDATE accounts')).toBe(true);
-    expect(has(calls, "INSERT INTO credit_transactions")).toBe(true);
+    expect(has(calls, 'INSERT INTO credit_transactions')).toBe(true);
 
-    const insert = calls.find((call) => call.text.includes('INSERT INTO credit_transactions'));
+    const insert = insertOf(calls, 'credit_transactions');
     expect(insert?.values).toEqual([ACCOUNT_ID, 30]);
   });
 
+  it('начисленное событие закрывает строку книги в completed', async () => {
+    const { calls, sql } = createFakeSql(
+      fakeDb({ account: true, plan: planRows[1], credits: 4 }),
+    );
+
+    await applyBillingEvent(sql, webhookEvent());
+
+    const insert = insertOf(calls, 'billing_transactions');
+    expect(insert?.values).toEqual([
+      ACCOUNT_ID,
+      'starter',
+      30,
+      '2026-12-01T00:00:00.000Z',
+      'evt_1',
+      'sub_1',
+      'completed',
+    ]);
+  });
+
   it('повтор события за тот же период — дубликат, без списаний и начислений', async () => {
-    const { calls, sql } = createFakeSql((text) => {
-      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
-        return [{ id: ACCOUNT_ID }];
-      }
-      if (text.includes('FROM subscriptions')) {
-        return [
-          {
-            provider: 'stripe',
-            status: 'active',
-            plan_id: 'starter',
-            current_period_end: new Date('2026-12-01T00:00:00.000Z'),
-            credits_snapshot: 30,
-          },
-        ];
-      }
-      return [];
-    });
+    const { calls, sql } = createFakeSql(
+      fakeDb({ account: true, subscription: SUBSCRIPTION_ROW }),
+    );
 
     const result = await applyBillingEvent(sql, webhookEvent());
 
     expect(result).toEqual({ kind: 'duplicate' });
     expect(has(calls, 'UPDATE accounts')).toBe(false);
-    expect(has(calls, 'INSERT INTO')).toBe(false);
+    expect(insertOf(calls, 'credit_transactions')).toBeUndefined();
+    expect(insertOf(calls, 'subscriptions')).toBeUndefined();
+    expect(insertOf(calls, 'billing_transactions')?.values).toContain('duplicate');
+  });
+
+  it('событие уже отработанной транзакции не начисляет второй раз', async () => {
+    const { calls, sql } = createFakeSql(
+      fakeDb({
+        account: true,
+        plan: planRows[1],
+        prior: { id: 'tx-1', status: 'completed' },
+      }),
+    );
+
+    const result = await applyBillingEvent(sql, webhookEvent());
+
+    expect(result).toEqual({ kind: 'duplicate' });
+    expect(has(calls, 'FOR UPDATE')).toBe(true);
+    expect(has(calls, 'UPDATE accounts')).toBe(false);
+    expect(insertOf(calls, 'credit_transactions')).toBeUndefined();
+    expect(insertOf(calls, 'billing_transactions')).toBeUndefined();
+  });
+
+  it('pending-строку из книги дообрабатываем на месте, без второй строки', async () => {
+    const { calls, sql } = createFakeSql(
+      fakeDb({
+        account: true,
+        plan: planRows[1],
+        credits: 0,
+        prior: { id: 'tx-1', status: 'pending' },
+      }),
+    );
+
+    const result = await applyBillingEvent(sql, webhookEvent());
+
+    expect(result).toEqual({ kind: 'granted', delta: 30, balance: 30 });
+    const update = calls.find((call) => call.text.includes('UPDATE billing_transactions'));
+    expect(update).toBeDefined();
+    expect(update?.values).toContain('tx-1');
+    expect(update?.values).toContain('completed');
+    expect(insertOf(calls, 'billing_transactions')).toBeUndefined();
   });
 
   it('продление на новый период начисляет ещё раз', async () => {
-    const { sql } = createFakeSql((text) => {
-      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
-        return [{ id: ACCOUNT_ID }];
-      }
-      if (text.includes('FROM subscriptions')) {
-        return [
-          {
-            provider: 'stripe',
-            status: 'active',
-            plan_id: 'starter',
-            current_period_end: new Date('2026-11-01T00:00:00.000Z'),
-            credits_snapshot: 30,
-          },
-        ];
-      }
-      if (text.includes('FROM plans')) {
-        return [planRows[1]];
-      }
-      if (text.includes('FOR UPDATE')) {
-        return [{ credits: 5 }];
-      }
-      return [];
-    });
+    const { sql } = createFakeSql(
+      fakeDb({
+        account: true,
+        subscription: { ...SUBSCRIPTION_ROW, current_period_end: new Date('2026-11-01T00:00:00.000Z') },
+        plan: planRows[1],
+        credits: 5,
+      }),
+    );
 
     const result = await applyBillingEvent(
       sql,
@@ -599,23 +694,7 @@ describe('applyBillingEvent', () => {
   });
 
   it('отмена: подписка canceled, кредиты не возвращаются', async () => {
-    const { calls, sql } = createFakeSql((text) => {
-      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
-        return [{ id: ACCOUNT_ID }];
-      }
-      if (text.includes('FROM subscriptions')) {
-        return [
-          {
-            provider: 'stripe',
-            status: 'active',
-            plan_id: 'starter',
-            current_period_end: new Date('2026-12-01T00:00:00.000Z'),
-            credits_snapshot: 30,
-          },
-        ];
-      }
-      return [];
-    });
+    const { calls, sql } = createFakeSql(fakeDb({ account: true, subscription: SUBSCRIPTION_ROW }));
 
     const result = await applyBillingEvent(
       sql,
@@ -629,21 +708,9 @@ describe('applyBillingEvent', () => {
   });
 
   it('аккаунт из metadata мёртв, но подписка известна → начисляем её владельцу', async () => {
-    const { calls, sql } = createFakeSql((text) => {
-      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
-        return [];
-      }
-      if (text.includes('FROM subscriptions')) {
-        return [{ account_id: ACCOUNT_ID }];
-      }
-      if (text.includes('FROM plans')) {
-        return [planRows[1]];
-      }
-      if (text.includes('FOR UPDATE')) {
-        return [{ credits: 0 }];
-      }
-      return [];
-    });
+    const { calls, sql } = createFakeSql(
+      fakeDb({ ownerBySubscription: true, plan: planRows[1] }),
+    );
 
     const result = await applyBillingEvent(
       sql,
@@ -656,15 +723,7 @@ describe('applyBillingEvent', () => {
   });
 
   it('известный тариф отдаёт свои кредиты; неизвестный — ни одного', async () => {
-    const unknown = createFakeSql((text) => {
-      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
-        return [{ id: ACCOUNT_ID }];
-      }
-      if (text.includes('FOR UPDATE')) {
-        return [{ credits: 7 }];
-      }
-      return [];
-    });
+    const unknown = createFakeSql(fakeDb({ account: true, credits: 7 }));
 
     const result = await applyBillingEvent(unknown.sql, webhookEvent({ planId: 'ghost' }));
 
@@ -674,17 +733,13 @@ describe('applyBillingEvent', () => {
   });
 
   it('событие без provider_ref не начисляет: нечем опознать повтор', async () => {
-    const { calls, sql } = createFakeSql((text) => {
-      if (text.includes('FROM accounts WHERE id') && !text.includes('FOR UPDATE')) {
-        return [{ id: ACCOUNT_ID }];
-      }
-      return [];
-    });
+    const { calls, sql } = createFakeSql(fakeDb({ account: true }));
 
     const result = await applyBillingEvent(sql, webhookEvent({ providerRef: null }));
 
     expect(result).toEqual({ kind: 'unresolved' });
     expect(has(calls, 'UPDATE accounts')).toBe(false);
+    expect(insertOf(calls, 'billing_transactions')?.values).toContain('pending');
   });
 });
 

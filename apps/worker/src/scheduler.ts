@@ -18,6 +18,11 @@
  * идеи так и нет, это `no_ideas`. Проект с сорванным онбордингом помечается
  * `status = 'error'`, но соседние проекты тика продолжают.
  *
+ * До всего этого тик делает то, без чего автопилот вообще не стартует:
+ * проектам с `auto_schedule = true` и пустым `next_run_at` он ставит первый
+ * слот (`armUnslottedProjects`). Без этого прохода новый проект с NULL жил бы
+ * вечно: планировщик берёт только `next_run_at <= now`.
+ *
  * Структура та же, что была: что делать на тике — `runScheduledGeneration`,
  * как часто — `schedulerTickMs()`, цикл с чистой остановкой — `startScheduler()`.
  *
@@ -26,7 +31,13 @@
  * нет, а пакеты править нельзя.
  */
 
-import { AppError, DEFAULT_CLIENT_MARKUP_PERCENT, type BudgetPolicy } from '@seobot/shared';
+import {
+  AppError,
+  DEFAULT_CLIENT_MARKUP_PERCENT,
+  firstRunAt,
+  slotOrigin as slotOriginOf,
+  type BudgetPolicy,
+} from '@seobot/shared';
 import type { EnvSource } from '@seobot/shared';
 import type { Queue } from 'bullmq';
 import {
@@ -52,6 +63,7 @@ import type {
   PlannedHeadline,
   PlannedIdea,
   SchedulerRepository,
+  UnslottedProject,
 } from './repository';
 
 /** Интервал тика по умолчанию: 15 минут. */
@@ -116,6 +128,8 @@ export interface SchedulerPorts {
   readonly errorLog?: (message: string) => void;
   /** Лимит проектов за тик (по умолчанию `PROJECTS_PER_TICK`). */
   readonly limit?: number;
+  /** Сколько проектов без слота вооружить первым запуском (по умолчанию `ARM_PER_TICK`). */
+  readonly armLimit?: number;
   /** Пауза для проекта без кредитов (по умолчанию `NO_CREDITS_RETRY_MS`). */
   readonly noCreditsRetryMs?: number;
   /** Пауза для проекта на паузе по бюджету (по умолчанию `NO_BUDGET_RETRY_MS`). */
@@ -149,13 +163,106 @@ export type ProjectTickOutcome =
  * Обычно это наступивший `next_run_at`: иначе расписание каждый тик уезжает
  * на время своей же обработки. Но если планировщик стоял неделю, отсчёт от
  * старого слота дал бы серию немедленных повторов; поэтому берём более позднюю
- * из двух точек.
+ * из двух точек. Правило живёт в `@seobot/shared` (там же, где и календарь),
+ * здесь только проекция на поле записи проекта.
  */
 export function slotOrigin(project: DueProject, at: Date): Date {
-  if (project.nextRunAt === null || project.nextRunAt.getTime() <= at.getTime()) {
-    return at;
+  return slotOriginOf(project.nextRunAt, at);
+}
+
+/**
+ * Сколько проектов без слота вооружить за один тик.
+ *
+ * Проектов без `next_run_at` может быть сразу много (например, после импорта
+ * базы), а вооружение — дешёвый `UPDATE` по одному проекту. 50 за тик значит,
+ * что тысяча новых проектов встанет в расписание за ~20 минут тиков и ни один
+ * из них не ждёт дольше получаса.
+ */
+export const ARM_PER_TICK = 50;
+
+/**
+ * Первый слот проекта, у которого расписания ещё нет.
+ *
+ * Считаем от «сейчас» и в таймзоне проекта: клиент, выбравший «понедельник,
+ * 9:00» в `Europe/Moscow`, увидит в `next_run_at` 06:00 UTC понедельника, а не
+ * девять утра по серверному времени.
+ */
+export function projectFirstRunAt(project: UnslottedProject, at: Date): Date {
+  return firstRunAt(
+    {
+      postsPerWeek: project.postsPerWeek,
+      preferredWeekday: project.preferredWeekday,
+      preferredHour: project.preferredHour,
+      timezone: project.timezone,
+    },
+    at,
+  );
+}
+
+/**
+ * Автопланирование: проектам без слота ставим первый.
+ *
+ * Планировщик берёт в работу только `next_run_at IS NOT NULL AND next_run_at
+ * <= now`, поэтому проект, созданный с NULL, сам не стартовал бы никогда —
+ * онбордингу идей и первому тиканию нужен хотя бы один слот. Этот проход
+ * идёт ПЕРЕД выбором проектов с наступившим слотом и правил не меняет:
+ *
+ * - `auto_schedule = false` — слот не ставим вовсе (расписание ведёт человек
+ *   или кнопка «Generate now»);
+ * - слот уже есть — не перезаписываем: условие `next_run_at IS NULL` в `UPDATE`
+ *   проигрывает гонку кнопке «Generate now» и второму экземпляру планировщика,
+ *   и это правильный исход, а не ошибка;
+ * - ошибка одного проекта не останавливает ни остальные проекты, ни тик.
+ */
+export async function armUnslottedProjects(
+  ports: SchedulerPorts,
+  at: Date,
+): Promise<number> {
+  const log = ports.log ?? ((message: string): void => console.log(message));
+  const errorLog = ports.errorLog ?? ((message: string): void => console.error(message));
+
+  let candidates: UnslottedProject[];
+  try {
+    candidates = await ports.repo.unslottedProjects(ports.armLimit ?? ARM_PER_TICK);
+  } catch (error: unknown) {
+    errorLog(
+      `scheduler: не получил проекты без слота — автопланирование в этом тике пропущено: ` +
+        describeError(error),
+    );
+    return 0;
   }
-  return project.nextRunAt;
+
+  let armed = 0;
+  for (const project of candidates) {
+    if (!project.autoSchedule) {
+      // Основное правило в SQL-фильтре; эта проверка — страховка, что случайная
+      // правка запроса не заставит планировщика включиться там, где его выключили.
+      log(`scheduler: «${project.name}» — auto_schedule выключен, первый слот не ставлю`);
+      continue;
+    }
+    try {
+      const first = projectFirstRunAt(project, at);
+      const set = await ports.repo.setFirstRunAt(project.id, first);
+      if (!set) {
+        log(
+          `scheduler: «${project.name}» — слот уже поставили не мы (ручной запуск или ` +
+            'второй экземпляр), не перезаписываю',
+        );
+        continue;
+      }
+      armed += 1;
+      log(
+        `scheduler: «${project.name}» — автопланирование: первый слот ${first.toISOString()} ` +
+          `(${project.postsPerWeek} пост./нед, таймзона ${project.timezone})`,
+      );
+    } catch (error: unknown) {
+      errorLog(
+        `scheduler: «${project.name}» — не удалось поставить первый слот: ${describeError(error)}`,
+      );
+    }
+  }
+
+  return armed;
 }
 
 /** Следующий слот проекта по его расписанию. */
@@ -415,7 +522,11 @@ export async function tickProject(
 }
 
 /**
- * Один тик планировщика: все проекты с наступившим слотом.
+ * Один тик планировщика: автопланирование, затем все проекты с наступившим слотом.
+ *
+ * Первым идёт проход автопланирования (`armUnslottedProjects`): у проекта без
+ * `next_run_at` слота ещё нет, и пока его не поставили, он не появится ни в
+ * одном последующем тике.
  *
  * Ошибка одного проекта не отменяет остальные — иначе один кривой проект
  * останавливает весь автопилот. Возвращает число поставленных задач.
@@ -425,6 +536,11 @@ export async function runScheduledGeneration(ports: SchedulerPorts): Promise<num
   const log = ports.log ?? ((message: string): void => console.log(message));
   const errorLog =
     ports.errorLog ?? ((message: string): void => console.error(message));
+
+  const armed = await armUnslottedProjects(ports, at);
+  if (armed > 0) {
+    log(`scheduler tick ${at.toISOString()}: первый слот получен проектов ${armed}`);
+  }
 
   const projects = await ports.repo.dueProjects(at, ports.limit ?? PROJECTS_PER_TICK);
   if (projects.length === 0) {

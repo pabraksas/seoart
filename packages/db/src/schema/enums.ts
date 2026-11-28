@@ -109,6 +109,36 @@ export const subscriptionStatus = pgEnum('subscription_status', [
 ]);
 
 /**
+ * О чём транзакция биллинга: зачисление кредитов или выдача/продление
+ * лицензии (плана). См. `billing_transactions`.
+ */
+export const billingTransactionKind = pgEnum('billing_transaction_kind', [
+  'credits',
+  'plan',
+]);
+
+/**
+ * Судьба транзакции биллинга.
+ *
+ * `pending` — событие есть, деньги ещё не выданы: неразобранный webhook или
+ * ручная заявка, которую оператор подтвердит руками. `completed` — применено.
+ * `rejected` — оператор отказал. `duplicate` — такой платёж уже учтён,
+ * начислять второй раз нельзя.
+ */
+export const billingTransactionStatus = pgEnum('billing_transaction_status', [
+  'pending',
+  'completed',
+  'rejected',
+  'duplicate',
+]);
+
+/** Откуда взялась транзакция биллинга: провайдер сам или админ. */
+export const billingTransactionSource = pgEnum('billing_transaction_source', [
+  'webhook',
+  'manual',
+]);
+
+/**
  * Что делать, когда денежный бюджет тарифа исчерпан.
  *
  * `free` — продолжить на бесплатных моделях (`FREE_MODEL_STRONG`/`FREE_MODEL_FAST`):
