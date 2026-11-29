@@ -51,6 +51,35 @@ export interface AdminCopy {
   };
   readonly emptyAccounts: string;
 
+  /**
+   * Поиск аккаунта по почте: поле, подсказки и строки результата. Таблицы всех
+   * аккаунтов на странице больше нет — аккаунт выбирают вводом почты.
+   */
+  readonly accountPicker: {
+    readonly label: string;
+    readonly placeholder: string;
+    readonly hint: string;
+    /** Подстановка {count}. */
+    readonly found: string;
+    readonly nothing: string;
+    /** Подстановка {email}. */
+    readonly selected: string;
+    readonly clear: string;
+  };
+
+  /** Карточка выбранного аккаунта: чем он различается и его деньги. */
+  readonly accountCard: {
+    readonly title: string;
+    readonly empty: string;
+    readonly emailLabel: string;
+    readonly nameLabel: string;
+    readonly idLabel: string;
+    readonly policyLabel: string;
+  };
+
+  /** Подсказка в форме без выбранного аккаунта: что сделать, чтобы она ожила. */
+  readonly noAccountHint: string;
+
   readonly creditsTitle: string;
   readonly creditsHint: string;
   /** Подстановка {balance}. */
@@ -281,6 +310,27 @@ const en: AdminCopy = {
   },
   emptyAccounts: 'No accounts yet.',
 
+  accountPicker: {
+    label: 'Account e-mail',
+    placeholder: 'Part of the e-mail, for example abraksas',
+    hint: 'A case-insensitive substring, up to 10 results. Pick one account — every form on the page works on it.',
+    found: 'Found {count} accounts',
+    nothing: 'No account matches this e-mail.',
+    selected: 'Selected: {email}',
+    clear: 'Clear',
+  },
+
+  accountCard: {
+    title: 'Account card',
+    empty: 'No account selected. Find it by e-mail above — until then the forms stay inactive.',
+    emailLabel: 'E-mail',
+    nameLabel: 'Name',
+    idLabel: 'ID',
+    policyLabel: 'Budget policy',
+  },
+
+  noAccountHint: 'Pick an account in the search above to make this form active.',
+
   creditsTitle: 'Issue or write off credits',
   creditsHint:
     'One operation: the balance changes and a row appears in the ledger at the same time. A negative balance is not allowed.',
@@ -305,7 +355,7 @@ const en: AdminCopy = {
   policyHint:
     'What happens when the money budget of the period is spent: keep going on free models, or stop runs until the next period. The choice is saved per account.',
   policyAccountLabel: 'Account',
-  policyAccountHint: 'Same account as the credits form above, or pick another one.',
+  policyAccountHint: 'The same account as the credits form; another one is picked in the search above.',
   policyLabel: 'When the budget runs out',
   policies: {
     free: 'Free models',
@@ -521,6 +571,27 @@ const ru: AdminCopy = {
   },
   emptyAccounts: 'Аккаунтов пока нет.',
 
+  accountPicker: {
+    label: 'Почта аккаунта',
+    placeholder: 'Кусок почты, например abraksas',
+    hint: 'Подстрока без учёта регистра, не больше 10 результатов. Выберите аккаунт — все формы на странице работают по нему.',
+    found: 'Найдено аккаунтов: {count}',
+    nothing: 'Под эту почту нет ни одного аккаунта.',
+    selected: 'Выбран: {email}',
+    clear: 'Сбросить',
+  },
+
+  accountCard: {
+    title: 'Карточка аккаунта',
+    empty: 'Аккаунт не выбран. Найдите его по почте выше — до этого формы неактивны.',
+    emailLabel: 'Почта',
+    nameLabel: 'Имя',
+    idLabel: 'Идентификатор',
+    policyLabel: 'Политика бюджета',
+  },
+
+  noAccountHint: 'Выберите аккаунт в поиске выше — форма станет активной.',
+
   creditsTitle: 'Выдать или списать кредиты',
   creditsHint:
     'Одна операция: баланс меняется и строка появляется в журнале одновременно. Уйти в минус нельзя.',
@@ -545,7 +616,7 @@ const ru: AdminCopy = {
   policyHint:
     'Что делать, когда денежный бюджет периода исчерпан: писать статьи бесплатными моделями или остановить прогоны до нового периода. Выбор сохраняется на аккаунт.',
   policyAccountLabel: 'Аккаунт',
-  policyAccountHint: 'Тот же аккаунт, что в форме кредитов выше, или любой другой.',
+  policyAccountHint: 'Тот же аккаунт, что в форме кредитов; другой выбирается в поиске выше.',
   policyLabel: 'При исчерпании бюджета',
   policies: {
     free: 'Бесплатные модели',

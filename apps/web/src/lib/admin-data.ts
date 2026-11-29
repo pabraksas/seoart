@@ -57,6 +57,9 @@ export const RECENT_LIMIT = 12;
 /** Сколько аккаунтов показывает таблица: выше — только поиском, не в MVP. */
 export const ACCOUNTS_LIMIT = 200;
 
+/** Сколько аккаунтов отдаёт поиск по почте: десять — это читается без скролла. */
+export const ACCOUNT_SEARCH_LIMIT = 10;
+
 /** scale(12,6) у `llm_calls.cost_usd`: в долларе храним шесть знаков. */
 const USD_SCALE = 1_000_000;
 
@@ -317,6 +320,12 @@ export function parseBudgetPolicyCommand(body: unknown): ParseResult<BudgetPolic
 export interface AccountRow {
   readonly id: string;
   readonly name: string;
+  /**
+   * Почта владельца: `users.email` самого раннего пользователя аккаунта.
+   * `null` — у аккаунта нет ни одного пользователя (заведён скриптом), тогда
+   * `toAccountView` подставляет имя.
+   */
+  readonly email: unknown;
   readonly credits: unknown;
   readonly projects: unknown;
   readonly articles: unknown;
@@ -332,10 +341,15 @@ export interface AccountRow {
   readonly budget_policy: unknown;
 }
 
-/** Аккаунт в таблице админки. */
+/** Аккаунт в карточке и в поиске админки. */
 export interface AccountView {
   readonly id: string;
   readonly name: string;
+  /**
+   * Почта владельца — то, чем аккаунт различается вживую (`gmail.com` у нас
+   * несколько). У аккаунта без пользователя совпадает с `name`.
+   */
+  readonly email: string;
   readonly credits: number;
   readonly projects: number;
   readonly articles: number;
@@ -356,9 +370,11 @@ export interface AccountView {
   readonly budgetPolicy: BudgetPolicy;
 }
 
-/** Строка `llm_calls` вместе с именем аккаунта. */
+/** Строка `llm_calls` вместе с аккаунтом. */
 export interface LlmCallRow {
   readonly id: string;
+  /** `llm_calls.account_id` — по нему список фильтруется под выбранный аккаунт. */
+  readonly account_id: string;
   readonly account_name: string;
   readonly step: string | null;
   readonly model: string | null;
@@ -375,6 +391,7 @@ export interface LlmCallRow {
 /** Вызов LLM в списке «последние». */
 export interface LlmCallView {
   readonly id: string;
+  readonly accountId: string;
   readonly accountName: string;
   readonly step: string | null;
   readonly model: string;
@@ -388,9 +405,11 @@ export interface LlmCallView {
   readonly createdAt: string;
 }
 
-/** Строка `credit_transactions` вместе с именем аккаунта. */
+/** Строка `credit_transactions` вместе с аккаунтом. */
 export interface CreditTxRow {
   readonly id: string;
+  /** `credit_transactions.account_id` — фильтр журнала по выбранному аккаунту. */
+  readonly account_id: string;
   readonly account_name: string;
   readonly delta: unknown;
   readonly reason: unknown;
@@ -400,6 +419,7 @@ export interface CreditTxRow {
 /** Движение кредита в журнале. */
 export interface CreditTxView {
   readonly id: string;
+  readonly accountId: string;
   readonly accountName: string;
   readonly delta: number;
   readonly reason: CreditReasonKey;
@@ -428,11 +448,22 @@ export interface AdminOverview {
   readonly creditTransactions: readonly CreditTxView[];
 }
 
+/**
+ * Почта для поиска и карточки: `users.email` или имя аккаунта, если
+ * пользователя нет (строку завели сидом или скриптом). Пустая строка в почте
+ * — то же самое, что `null`: показывать нечего, берём имя.
+ */
+function emailOf(raw: unknown, fallback: string): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  return text === '' ? fallback : text;
+}
+
 /** Строка БД → строка таблицы: числа из строк, себестоимость — нормализованная строка. */
 export function toAccountView(row: AccountRow): AccountView {
   return {
     id: row.id,
     name: row.name,
+    email: emailOf(row.email, row.name),
     credits: toInt(row.credits),
     projects: toCount(row.projects),
     articles: toCount(row.articles),
@@ -451,6 +482,7 @@ export function toAccountView(row: AccountRow): AccountView {
 export function toLlmCallView(row: LlmCallRow): LlmCallView {
   return {
     id: row.id,
+    accountId: row.account_id,
     accountName: row.account_name,
     step: row.step,
     model: row.model ?? '',
@@ -473,6 +505,7 @@ export function toLlmCallView(row: LlmCallRow): LlmCallView {
 export function toCreditTxView(row: CreditTxRow): CreditTxView {
   return {
     id: row.id,
+    accountId: row.account_id,
     accountName: row.account_name,
     delta: toInt(row.delta),
     reason: isCreditReason(row.reason) ? row.reason : 'adjust',
@@ -502,6 +535,38 @@ export function goesNegative(balance: unknown, delta: number): boolean {
 }
 
 /**
+ * Поиск аккаунтов по почте: подстрока без регистра, не больше `limit` штук.
+ *
+ * Пустой запрос — «покажи начало списка»: полной таблицы аккаунтов на странице
+ * больше нет, и без этого оператор не увидел бы ни одного варианта, пока не
+ * вспомнит точную почту. Ищем только по `email`, потому что у аккаунта без
+ * пользователя в `email` лежит имя (`emailOf`), и по нему аккаунт находится
+ * тем же вводом. Порядок входящего списка сохраняется: он «свежие раньше».
+ */
+export function filterAccountsByEmail(
+  accounts: readonly AccountView[],
+  query: string,
+  limit: number = ACCOUNT_SEARCH_LIMIT,
+): AccountView[] {
+  const size = toCount(limit);
+  if (size === 0) {
+    return [];
+  }
+
+  const needle = query.trim().toLowerCase();
+  const found: AccountView[] = [];
+  for (const account of accounts) {
+    if (found.length >= size) {
+      break;
+    }
+    if (needle === '' || account.email.toLowerCase().includes(needle)) {
+      found.push(account);
+    }
+  }
+  return found;
+}
+
+/**
  * Сводка оператора: аккаунты со счётчиками, себестоимость, клиентская цена,
  * бюджет и последние строки двух журналов.
  *
@@ -515,11 +580,18 @@ export function goesNegative(balance: unknown, delta: number): boolean {
  * действующая (`active` или `past_due`), самый свежий период; у аккаунта без
  * подписки план берётся из `accounts.plan_id`, а отсчёт «потрачено» идёт от
  * `now() − 30 дней` (периода нет — считаем скользящий месяц).
+ *
+ * Почта берётся отдельным `LEFT JOIN LATERAL ... LIMIT 1`: `accounts.name` —
+ * это домен, и три `gmail.com` им не различить, а искать аккаунт в админке
+ * принято по почте. Берём самого раннего пользователя: он заводил аккаунт, и
+ * второй вход (учётка коллеги) не должен менять подпись аккаунта от загрузки к
+ * загрузке.
  */
 export async function loadAdminOverview(db: Db): Promise<AdminOverview> {
   const accountRows: AccountRow[] = await db.$client`
     SELECT a.id,
            a.name,
+           u.email,
            a.credits,
            (SELECT count(*)::int FROM projects p WHERE p.account_id = a.id) AS projects,
            (SELECT count(*)::int
@@ -549,6 +621,13 @@ export async function loadAdminOverview(db: Db): Promise<AdminOverview> {
          ORDER BY s0.current_period_end DESC NULLS LAST, s0.created_at DESC
          LIMIT 1
       ) s ON true
+      LEFT JOIN LATERAL (
+        SELECT u0.email
+          FROM users u0
+         WHERE u0.account_id = a.id
+         ORDER BY u0.created_at ASC NULLS LAST, u0.email
+         LIMIT 1
+      ) u ON true
       LEFT JOIN plans plan ON plan.id = COALESCE(s.plan_id, a.plan_id)
      ORDER BY a.created_at DESC, a.id DESC
      LIMIT ${ACCOUNTS_LIMIT}
@@ -556,6 +635,7 @@ export async function loadAdminOverview(db: Db): Promise<AdminOverview> {
 
   const callRows: LlmCallRow[] = await db.$client`
     SELECT l.id,
+           l.account_id,
            a.name AS account_name,
            l.step,
            l.model,
@@ -573,6 +653,7 @@ export async function loadAdminOverview(db: Db): Promise<AdminOverview> {
 
   const txRows: CreditTxRow[] = await db.$client`
     SELECT t.id,
+           t.account_id,
            a.name AS account_name,
            t.delta,
            t.reason,
@@ -628,13 +709,14 @@ export async function applyCreditAdjustment(
 
     const inserted: Array<{
       id: string;
+      account_id: string;
       delta: unknown;
       reason: unknown;
       created_at: unknown;
     }> = await tx`
       INSERT INTO credit_transactions (account_id, delta, reason)
       VALUES (${command.accountId}, ${command.delta}, ${command.reason})
-      RETURNING id, delta, reason, created_at
+      RETURNING id, account_id, delta, reason, created_at
     `;
     await tx`
       UPDATE accounts

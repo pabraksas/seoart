@@ -7,13 +7,17 @@ import { formatCost, formatMoment, isUuid } from '@/lib/admin-data';
 import { adminErrorText, fill, type AdminCopy } from '@/lib/admin-copy';
 
 interface Props {
+  /** Лицензии выбранного аккаунта: список фильтрует родитель. */
   readonly licenses: readonly LicenseView[];
+  /** Все аккаунты — нужны только для подписей строк (почты). */
   readonly accounts: readonly AccountView[];
+  /** Аккаунт, выбранный поиском: он же адресат выдачи лицензии. */
+  readonly selectedAccountId: string;
   readonly plans: readonly PlanAdminView[];
   readonly copy: AdminCopy;
   /**
    * Перечитать лицензии и сводку аккаунтов: выдача лицензии зачисляет кредиты,
-   * поэтому баланс в таблице аккаунтов тоже становится просроченным.
+   * поэтому баланс в карточке аккаунта тоже становится просроченным.
    */
   readonly onSaved: () => void;
 }
@@ -67,8 +71,14 @@ function defaultPeriodEnd(): string {
  * обе формы зовут `onSaved()` — список показывает то, что легло в базу, а не то,
  * что мы отправили.
  */
-export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Props) {
-  const [accountId, setAccountId] = useState(accounts[0]?.id ?? '');
+export function LicensesSection({
+  licenses,
+  accounts,
+  selectedAccountId,
+  plans,
+  copy,
+  onSaved,
+}: Props) {
   const [planId, setPlanId] = useState(plans[0]?.id ?? '');
   const [periodEnd, setPeriodEnd] = useState<string>(defaultPeriodEnd);
   const [reference, setReference] = useState('');
@@ -81,25 +91,24 @@ export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Pr
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const accountNames = useMemo(
-    () => new Map(accounts.map((account) => [account.id, account.name])),
+  /** Подпись аккаунта — почта: доменов (`accounts.name`) у нас несколько одинаковых. */
+  const accountLabels = useMemo(
+    () => new Map(accounts.map((account) => [account.id, account.email])),
     [accounts],
   );
   const planNames = useMemo(() => new Map(plans.map((plan) => [plan.id, plan.name])), [plans]);
+  const selected = accounts.find((account) => account.id === selectedAccountId);
 
-  // Аккаунты и тарифы приходят после гидратации, поэтому первоначальный выбор
-  // мог остаться пустым или указать на удалённую строку: подставляем первую
-  // доступную, чтобы форму можно было отправить, не разворачивая список.
+  // Тарифы приходят после гидратации: первоначальный выбор мог остаться пустым
+  // или указать на удалённый план — подставляем первый доступный.
   useEffect(() => {
-    setAccountId((current) =>
-      accounts.some((account) => account.id === current) ? current : (accounts[0]?.id ?? ''),
-    );
     setPlanId((current) =>
       plans.some((plan) => plan.id === current) ? current : (plans[0]?.id ?? ''),
     );
-  }, [accounts, plans]);
+  }, [plans]);
 
-  const canIssue = isUuid(accountId) && planId !== '' && periodEnd !== '' && !issuing;
+  const canIssue =
+    isUuid(selectedAccountId) && planId !== '' && periodEnd !== '' && !issuing;
   const canMove = isUuid(moveId) && moveDate !== '' && !moving;
 
   /** Строка таблицы выбирает лицензию для формы переноса и подставляет её дату. */
@@ -123,7 +132,7 @@ export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Pr
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          accountId,
+          accountId: selectedAccountId,
           planId,
           periodEnd,
           reference: trimmed === '' ? null : trimmed,
@@ -140,7 +149,7 @@ export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Pr
       }
       setNotice(
         fill(copy.licenseIssued, {
-          name: accountNames.get(accountId) ?? accountId,
+          name: accountLabels.get(selectedAccountId) ?? selectedAccountId,
           credits: body.credits ?? 0,
           balance: body.balance ?? 0,
         }),
@@ -193,7 +202,9 @@ export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Pr
     <div className="space-y-4">
       <div className="overflow-x-auto rounded-xl border border-neutral-200 bg-white">
         {licenses.length === 0 ? (
-          <p className="p-6 text-sm text-neutral-500">{copy.emptyLicenses}</p>
+          <p className="p-6 text-sm text-neutral-500">
+            {selected === undefined ? copy.noAccountHint : copy.emptyLicenses}
+          </p>
         ) : (
           <table className="w-full text-sm">
             <thead className="border-b border-neutral-200 bg-neutral-50 text-neutral-500">
@@ -231,7 +242,7 @@ export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Pr
                     <span className="block font-medium text-neutral-900">
                       {(license.accountId === null
                         ? undefined
-                        : accountNames.get(license.accountId)) ?? '—'}
+                        : accountLabels.get(license.accountId)) ?? '—'}
                     </span>
                     <span className="block text-xs text-neutral-400">{license.id.slice(0, 8)}</span>
                   </th>
@@ -263,21 +274,20 @@ export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Pr
         </h3>
         <p className="text-sm text-neutral-600 sm:col-span-2">{copy.licenseIssueHint}</p>
 
-        <label className="space-y-1 text-sm">
+        <div className="space-y-1 text-sm">
           <span className="font-medium text-neutral-800">{copy.licenseAccountLabel}</span>
-          <select
-            value={accountId}
-            onChange={(event) => setAccountId(event.target.value)}
-            className={fieldClass}
+          <p
+            className={`mt-1 block w-full rounded-md border px-3 py-2 ${
+              selected === undefined
+                ? 'border-dashed border-neutral-300 bg-neutral-50 text-neutral-400'
+                : 'border-neutral-200 bg-neutral-50 text-neutral-900'
+            }`}
           >
-            <option value="">—</option>
-            {accounts.map((account) => (
-              <option key={account.id} value={account.id}>
-                {account.name} · {account.credits}
-              </option>
-            ))}
-          </select>
-        </label>
+            {selected === undefined
+              ? copy.noAccountHint
+              : `${selected.email} · ${selected.credits}`}
+          </p>
+        </div>
 
         <label className="space-y-1 text-sm">
           <span className="font-medium text-neutral-800">{copy.licensePlanLabel}</span>
@@ -342,7 +352,7 @@ export function LicensesSection({ licenses, accounts, plans, copy, onSaved }: Pr
             <option value="">—</option>
             {licenses.map((license) => (
               <option key={license.id} value={license.id}>
-                {(license.accountId === null ? undefined : accountNames.get(license.accountId)) ??
+                {(license.accountId === null ? undefined : accountLabels.get(license.accountId)) ??
                   '—'}{' '}
                 · {license.id.slice(0, 8)} · {formatMoment(license.currentPeriodEnd)}
               </option>

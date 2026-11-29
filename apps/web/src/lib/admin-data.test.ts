@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import {
   ACCOUNTS_LIMIT,
+  ACCOUNT_SEARCH_LIMIT,
   CREDIT_DELTA_LIMIT,
   CREDIT_REASONS,
   RECENT_LIMIT,
   budgetPolicyOf,
   diffUsdMicro,
+  filterAccountsByEmail,
   formatCost,
   formatDelta,
   formatMoment,
@@ -27,6 +29,7 @@ import {
   totalsOf,
   usdMicro,
   type AccountRow,
+  type AccountView,
   type AdminErrorCode,
 } from './admin-data';
 
@@ -255,6 +258,7 @@ describe('приведение строк БД', () => {
   const row: AccountRow = {
     id: ACCOUNT_ID,
     name: 'jivosite.ru',
+    email: 'owner@jivosite.ru',
     credits: '7',
     projects: '2',
     articles: '5',
@@ -270,6 +274,7 @@ describe('приведение строк БД', () => {
     expect(toAccountView(row)).toEqual({
       id: ACCOUNT_ID,
       name: 'jivosite.ru',
+      email: 'owner@jivosite.ru',
       credits: 7,
       projects: 2,
       articles: 5,
@@ -289,6 +294,7 @@ describe('приведение строк БД', () => {
       toAccountView({
         id: ACCOUNT_ID,
         name: 'x',
+        email: null,
         credits: null,
         projects: null,
         articles: null,
@@ -302,6 +308,7 @@ describe('приведение строк БД', () => {
     ).toEqual({
       id: ACCOUNT_ID,
       name: 'x',
+      email: 'x',
       credits: 0,
       projects: 0,
       articles: 0,
@@ -334,6 +341,7 @@ describe('приведение строк БД', () => {
     expect(
       toLlmCallView({
         id: 'call-1',
+        account_id: ACCOUNT_ID,
         account_name: 'example.com',
         step: null,
         model: 'baidu/ernie',
@@ -346,6 +354,7 @@ describe('приведение строк БД', () => {
       }),
     ).toEqual({
       id: 'call-1',
+      accountId: ACCOUNT_ID,
       accountName: 'example.com',
       step: null,
       model: 'baidu/ernie',
@@ -361,6 +370,7 @@ describe('приведение строк БД', () => {
   it('вызов LLM до наценки: клиентская цена 0 и markupPercent 0', () => {
     const view = toLlmCallView({
       id: 'call-2',
+      account_id: ACCOUNT_ID,
       account_name: 'example.com',
       step: 'write',
       model: 'baidu/ernie',
@@ -380,6 +390,7 @@ describe('приведение строк БД', () => {
     expect(
       toCreditTxView({
         id: 'tx-1',
+        account_id: ACCOUNT_ID,
         account_name: 'example.com',
         delta: '-1',
         reason: 'spend',
@@ -387,6 +398,7 @@ describe('приведение строк БД', () => {
       }),
     ).toEqual({
       id: 'tx-1',
+      accountId: ACCOUNT_ID,
       accountName: 'example.com',
       delta: -1,
       reason: 'spend',
@@ -398,6 +410,7 @@ describe('приведение строк БД', () => {
     expect(
       toCreditTxView({
         id: 'tx-2',
+        account_id: ACCOUNT_ID,
         account_name: 'x',
         delta: '1',
         reason: 'airdrop',
@@ -412,6 +425,7 @@ describe('totalsOf', () => {
     toAccountView({
       id: 'a',
       name: 'a',
+      email: 'a@example.com',
       credits: '10',
       projects: '2',
       articles: '3',
@@ -425,6 +439,7 @@ describe('totalsOf', () => {
     toAccountView({
       id: 'b',
       name: 'b',
+      email: 'b@example.com',
       credits: '5',
       projects: '1',
       articles: '0',
@@ -535,6 +550,7 @@ describe('бюджетная политика: разбор и суммы', () =
     const view = toAccountView({
       id: 'c',
       name: 'c',
+      email: 'c@example.com',
       credits: '0',
       projects: '0',
       articles: '0',
@@ -560,6 +576,154 @@ describe('goesNegative', () => {
     expect(goesNegative('5', 10)).toBe(false);
     expect(goesNegative('2', -3)).toBe(true);
     expect(goesNegative(null, -1)).toBe(true);
+  });
+});
+
+describe('почта аккаунта: из `users` или именем', () => {
+  const blank = {
+    credits: '0',
+    projects: '0',
+    articles: '0',
+    llm_calls: '0',
+    cost_usd: '0',
+    client_cost_usd: '0',
+    budget_usd: '0',
+    budget_spent_usd: '0',
+    budget_policy: 'free',
+  };
+
+  it('почта из `users` попадает в представление без изменений', () => {
+    expect(
+      toAccountView({
+        id: 'u-1',
+        name: 'gmail.com',
+        email: 'test+pavel.abraksas@gmail.com',
+        ...blank,
+      }).email,
+    ).toBe('test+pavel.abraksas@gmail.com');
+  });
+
+  it('обрезается по краям, а пустая и `null` — это имя аккаунта', () => {
+    const named = (email: unknown): string =>
+      toAccountView({ id: 'u-2', name: 'gmail.com', email, ...blank }).email;
+
+    expect(named('  pavel.abraksas@gmail.com ')).toBe('pavel.abraksas@gmail.com');
+    expect(named('')).toBe('gmail.com');
+    expect(named('   ')).toBe('gmail.com');
+    expect(named(null)).toBe('gmail.com');
+    expect(named(undefined)).toBe('gmail.com');
+  });
+});
+
+describe('filterAccountsByEmail', () => {
+  /** Аккаунт только что из SQL: почта `null` — пользователей нет. */
+  const account = (email: string | null, name: string): AccountView =>
+    toAccountView({
+      id: name,
+      name,
+      email,
+      credits: '1',
+      projects: '0',
+      articles: '0',
+      llm_calls: '0',
+      cost_usd: '0',
+      client_cost_usd: '0',
+      budget_usd: '0',
+      budget_spent_usd: '0',
+      budget_policy: 'free',
+    });
+
+  const accounts = [
+    account('test+pavel.abraksas@gmail.com', 'gmail.com'),
+    account('add+Pavel.Abraksas@GMAIL.com', 'gmail.com'),
+    account('pavel.abraksas@gmail.com', 'gmail.com'),
+    account('nekitminyaevcb@yandex.ru', 'yandex.ru'),
+    account(null, 'LinkHub QA'),
+  ];
+
+  const emails = (list: readonly AccountView[]): string[] => list.map((item) => item.email);
+
+  it('подстрока `abraksas` находит ровно три почты трёх разных аккаунтов', () => {
+    const found = filterAccountsByEmail(accounts, 'abraksas');
+
+    expect(found).toHaveLength(3);
+    expect(emails(found)).toEqual([
+      'test+pavel.abraksas@gmail.com',
+      'add+Pavel.Abraksas@GMAIL.com',
+      'pavel.abraksas@gmail.com',
+    ]);
+  });
+
+  it('регистр запроса и почты не важен', () => {
+    expect(emails(filterAccountsByEmail(accounts, 'ABRAKSAS'))).toEqual(
+      emails(filterAccountsByEmail(accounts, 'abraksas')),
+    );
+    expect(emails(filterAccountsByEmail(accounts, 'Pavel.Abraksas'))).toEqual(
+      emails(filterAccountsByEmail(accounts, 'pavel.abraksas')),
+    );
+    expect(filterAccountsByEmail(accounts, 'NEKITMINYAEVCB@YANDEX.RU')).toHaveLength(1);
+  });
+
+  it('полная почта находит один аккаунт', () => {
+    const found = filterAccountsByEmail(accounts, 'test+pavel.abraksas@gmail.com');
+
+    expect(emails(found)).toEqual(['test+pavel.abraksas@gmail.com']);
+    expect(found[0]?.name).toBe('gmail.com');
+  });
+
+  it('плюс в адресе — обычный символ поиска', () => {
+    expect(emails(filterAccountsByEmail(accounts, '+'))).toEqual([
+      'test+pavel.abraksas@gmail.com',
+      'add+Pavel.Abraksas@GMAIL.com',
+    ]);
+  });
+
+  it('пробелы по краям запроса не мешают, внутреннее слово ищется целиком', () => {
+    expect(filterAccountsByEmail(accounts, '  abraksas  ')).toHaveLength(3);
+    expect(filterAccountsByEmail(accounts, 'abraksas gmail')).toHaveLength(0);
+  });
+
+  it('пустой запрос — начало списка: без таблицы аккаунтов иначе не выбрать', () => {
+    expect(emails(filterAccountsByEmail(accounts, ''))).toEqual(emails(accounts));
+    expect(emails(filterAccountsByEmail(accounts, '   '))).toEqual(emails(accounts));
+  });
+
+  it('лимит режет хвост, по умолчанию — десять штук', () => {
+    const many = Array.from({ length: 15 }, (_, index) => account(`user${index}@example.com`, 'e'));
+
+    expect(filterAccountsByEmail(many, '')).toHaveLength(ACCOUNT_SEARCH_LIMIT);
+    expect(ACCOUNT_SEARCH_LIMIT).toBe(10);
+    expect(emails(filterAccountsByEmail(many, '', 2))).toEqual([
+      'user0@example.com',
+      'user1@example.com',
+    ]);
+    expect(emails(filterAccountsByEmail(many, 'exam', 1))).toEqual(['user0@example.com']);
+  });
+
+  it('нулевой, отрицательный и мусорный лимит — пустой ответ', () => {
+    for (const limit of [0, -5, Number.NaN]) {
+      expect(filterAccountsByEmail(accounts, 'abraksas', limit)).toEqual([]);
+    }
+  });
+
+  it('нет совпадения — пустой массив, а не исключение', () => {
+    expect(filterAccountsByEmail(accounts, 'abrakadabra')).toEqual([]);
+    expect(filterAccountsByEmail([], 'abraksas')).toEqual([]);
+    expect(filterAccountsByEmail(accounts, '@')).toHaveLength(4);
+  });
+
+  it('аккаунт без пользователя ищется по имени — оно и есть его «почта»', () => {
+    expect(emails(filterAccountsByEmail(accounts, 'linkhub'))).toEqual(['LinkHub QA']);
+    expect(emails(filterAccountsByEmail(accounts, 'QA'))).toEqual(['LinkHub QA']);
+  });
+
+  it('порядок входящего списка сохраняется и сам список не меняется', () => {
+    const before = [...accounts];
+    const found = filterAccountsByEmail(accounts, 'gmail');
+
+    expect(found.length).toBeLessThan(accounts.length);
+    expect(found).toEqual(before.slice(0, found.length));
+    expect(accounts).toEqual(before);
   });
 });
 

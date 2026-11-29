@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   BUDGET_POLICIES,
@@ -24,7 +24,8 @@ import {
 } from '@/lib/admin-data';
 import { adminErrorText, fill, type AdminCopy } from '@/lib/admin-copy';
 
-import { AccountsTable } from './accounts-table';
+import { AccountCard } from './account-card';
+import { AccountSearch } from './account-search';
 import { LicensesSection } from './licenses-section';
 import { PlansSection } from './plans-section';
 import { CreditTxTable, LlmCallsTable } from './recent-flows';
@@ -43,19 +44,27 @@ interface ApiError {
 }
 
 /**
- * Операторская панель: сводка (в том числе реальная стоимость, цена клиенту и
- * маржа), форма выдачи кредитов, переключатель политики бюджета, таблица
- * аккаунтов и два журнала.
+ * Операторская панель: сводка, поиск аккаунта по почте с его карточкой, форма
+ * выдачи кредитов, переключатель политики бюджета, тарифы, лицензии, заявки и
+ * два журнала.
+ *
+ * Аккаунт на странице один — его выбирают поиском, и все формы и списки
+ * работают по нему: `accounts.name` это домен, три `gmail.com` им не различить,
+ * а почта различает. Показывать два сотня аккаунтов таблицей незачем.
  *
  * Данные приходят с сервера (страница рендерит их сразу), а после успешной
  * операции и по кнопке «Обновить» перечитываются с `/api/admin/overview` —
- * так таблица показывает реальное сальдо и сохранённую политику, а не то, что
+ * так карточка показывает реальное сальдо и сохранённую политику, а не то, что
  * мы сами посчитали.
  */
 export function AdminPanel({ initial, copy, generatedAt }: Props) {
   const [overview, setOverview] = useState<AdminOverview>(initial);
   const [updatedAt, setUpdatedAt] = useState(generatedAt);
-  const [accountId, setAccountId] = useState(initial.accounts[0]?.id ?? '');
+  /**
+   * Выбранный аккаунт: сначала его нет намеренно — форма кредитов не должна
+   * случайно обновить первый попавший счёт, пока человек его не выбрал.
+   */
+  const [accountId, setAccountId] = useState('');
   const [delta, setDelta] = useState('10');
   const [reason, setReason] = useState<CreditReasonKey>('grant');
   const [busy, setBusy] = useState(false);
@@ -116,7 +125,7 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
    *
    * Отдельный список, а не часть сводки: у сводки своя роль (аккаунты и
    * журналы), а заявки живут своей страницей данных и перечитываются вместе с
-   * балансами — иначе «выдано +10» и число в таблице аккаунтов могут расходиться.
+   * балансами — иначе «выдано +10» и число в карточке аккаунта могут расходиться.
    */
   const reloadTransactions = useCallback(async (): Promise<void> => {
     try {
@@ -152,9 +161,10 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
       setOverview(data);
       setUpdatedAt(new Date().toISOString());
       // Аккаунт могли удалить между загрузками: снимаем выбор, иначе форма
-      // отправит uuid, которого больше нет.
+      // отправит uuid, которого больше нет. Другой вместо него не подставляем:
+      // выбрать аккаунт — решение оператора, а не наш догадливый дефолт.
       if (!data.accounts.some((account) => account.id === accountId)) {
-        setAccountId(data.accounts[0]?.id ?? '');
+        setAccountId('');
         setPolicyDraft(null);
       }
       // Тарифы, лицензии и заявки обновляются тем же нажатием «Обновить»: после
@@ -186,7 +196,7 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
       }
       setNotice(
         fill(copy.applied, {
-          name: overview.accounts.find((account) => account.id === accountId)?.name ?? accountId,
+          name: overview.accounts.find((account) => account.id === accountId)?.email ?? accountId,
           delta: formatDelta(Number(delta.trim()) || 0),
           balance: body.balance ?? 0,
         }),
@@ -200,18 +210,47 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
   };
 
   const selected = overview.accounts.find((account) => account.id === accountId);
+  const hasAccount = selected !== undefined;
   const canSubmit = isUuid(accountId) && delta.trim() !== '' && !busy;
   const totals = overview.totals;
 
-  /** Показанная политике: выбранное человеком, иначе сохранённая в базе. */
+  /** Показанное политике: выбранное человеком, иначе сохранённая в базе. */
   const policyValue: BudgetPolicy = policyDraft ?? selected?.budgetPolicy ?? DEFAULT_BUDGET_POLICY;
   const canSavePolicy = isUuid(accountId) && !policySaving;
 
-  /** Аккаунт меняем в обеих формах разом: неопубликованная политика снимается. */
+  /** Сменой аккаунта снимаем несохранённый выбор политики: он про другой счёт. */
   const selectAccount = (value: string): void => {
     setAccountId(value);
     setPolicyDraft(null);
   };
+
+  /**
+   * Списки показывают только выбранный аккаунт: без выбора не показывают ничего,
+   * иначе оператор принял бы чужие лицензии и заявки за свои.
+   */
+  const visibleLicenses = useMemo(
+    () =>
+      hasAccount ? licenses.filter((license) => license.accountId === accountId) : [],
+    [accountId, hasAccount, licenses],
+  );
+  const visibleTransactions = useMemo(
+    () =>
+      hasAccount
+        ? transactions.filter((transaction) => transaction.accountId === accountId)
+        : [],
+    [accountId, hasAccount, transactions],
+  );
+  const visibleCalls = useMemo(
+    () => (hasAccount ? overview.llmCalls.filter((call) => call.accountId === accountId) : []),
+    [accountId, hasAccount, overview.llmCalls],
+  );
+  const visibleCreditTransactions = useMemo(
+    () =>
+      hasAccount
+        ? overview.creditTransactions.filter((row) => row.accountId === accountId)
+        : [],
+    [accountId, hasAccount, overview.creditTransactions],
+  );
 
   /**
    * Смена политики бюджета аккаунта.
@@ -244,7 +283,7 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
       }
       setNotice(
         fill(copy.policyApplied, {
-          name: overview.accounts.find((account) => account.id === accountId)?.name ?? accountId,
+          name: overview.accounts.find((account) => account.id === accountId)?.email ?? accountId,
           policy: copy.policies[policy],
         }),
       );
@@ -256,6 +295,18 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
       setPolicySaving(false);
     }
   };
+
+  /** Класс и строка поля «аккаунт»: формы показывают выбор, а не список. */
+  const accountFieldClass = (picked: boolean): string =>
+    `mt-1 block w-full rounded-md border px-3 py-2 ${
+      picked
+        ? 'border-neutral-200 bg-neutral-50 text-neutral-900'
+        : 'border-dashed border-neutral-300 bg-neutral-50 text-neutral-400'
+    }`;
+  const accountLine =
+    selected === undefined ? copy.noAccountHint : `${selected.email} · ${selected.credits}`;
+  /** Поля форм активны только вместе с выбранным аккаунтом. */
+  const formDisabled = !hasAccount || busy || policySaving;
 
   return (
     <div className="space-y-8">
@@ -323,6 +374,20 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
 
       <section className="space-y-3">
         <div className="space-y-1">
+          <h2 className="text-lg font-semibold text-neutral-800">{copy.accountsTitle}</h2>
+          <p className="max-w-2xl text-sm text-neutral-600">{copy.accountsHint}</p>
+        </div>
+        <AccountSearch
+          accounts={overview.accounts}
+          selectedId={accountId}
+          onSelect={selectAccount}
+          copy={copy}
+        />
+        <AccountCard account={selected} copy={copy} />
+      </section>
+
+      <section className="space-y-3">
+        <div className="space-y-1">
           <h2 className="text-lg font-semibold text-neutral-800">{copy.creditsTitle}</h2>
           <p className="max-w-2xl text-sm text-neutral-600">{copy.creditsHint}</p>
         </div>
@@ -331,26 +396,15 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
           onSubmit={(event) => void handleSubmit(event)}
           className="grid gap-4 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3"
         >
-          <label className="space-y-1 text-sm sm:col-span-2">
+          <div className="space-y-1 text-sm sm:col-span-2">
             <span className="font-medium text-neutral-800">{copy.accountLabel}</span>
-            <select
-              value={accountId}
-              onChange={(event) => selectAccount(event.target.value)}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
-            >
-              <option value="">—</option>
-              {overview.accounts.map((account) => (
-                <option key={account.id} value={account.id}>
-                  {account.name} · {account.credits}
-                </option>
-              ))}
-            </select>
+            <p className={accountFieldClass(hasAccount)}>{accountLine}</p>
             <span className="block text-xs text-neutral-400">
               {selected === undefined
                 ? copy.accountHint
                 : fill(copy.balanceNow, { balance: selected.credits })}
             </span>
-          </label>
+          </div>
 
           <label className="space-y-1 text-sm">
             <span className="font-medium text-neutral-800">{copy.deltaLabel}</span>
@@ -359,7 +413,8 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
               step={1}
               value={delta}
               onChange={(event) => setDelta(event.target.value)}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
+              disabled={formDisabled}
+              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
             />
             <span className="block text-xs text-neutral-400">{copy.deltaHint}</span>
           </label>
@@ -369,7 +424,8 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
             <select
               value={reason}
               onChange={(event) => setReason(event.target.value as CreditReasonKey)}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
+              disabled={formDisabled}
+              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
             >
               {CREDIT_REASONS.map((value) => (
                 <option key={value} value={value}>
@@ -420,29 +476,19 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
           onSubmit={(event) => void handlePolicySubmit(event)}
           className="grid gap-4 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3"
         >
-          <label className="space-y-1 text-sm">
+          <div className="space-y-1 text-sm">
             <span className="font-medium text-neutral-800">{copy.policyAccountLabel}</span>
-            <select
-              value={accountId}
-              onChange={(event) => selectAccount(event.target.value)}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
-            >
-              <option value="">—</option>
-              {overview.accounts.map((account) => (
-                <option key={account.id} value={account.id}>
-                  {account.name} · {copy.policies[account.budgetPolicy]}
-                </option>
-              ))}
-            </select>
+            <p className={accountFieldClass(hasAccount)}>{accountLine}</p>
             <span className="block text-xs text-neutral-400">{copy.policyAccountHint}</span>
-          </label>
+          </div>
 
           <label className="space-y-1 text-sm">
             <span className="font-medium text-neutral-800">{copy.policyLabel}</span>
             <select
               value={policyValue}
               onChange={(event) => setPolicyDraft(event.target.value as BudgetPolicy)}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900"
+              disabled={formDisabled}
+              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
             >
               {BUDGET_POLICIES.map((value) => (
                 <option key={value} value={value}>
@@ -491,8 +537,9 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
           <p className="max-w-2xl text-sm text-neutral-600">{copy.licensesHint}</p>
         </div>
         <LicensesSection
-          licenses={licenses}
+          licenses={visibleLicenses}
           accounts={overview.accounts}
+          selectedAccountId={accountId}
           plans={plans}
           copy={copy}
           onSaved={() => void reload()}
@@ -507,8 +554,9 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
           <p className="max-w-2xl text-sm text-neutral-600">{copy.transactions.hint}</p>
         </div>
         <TransactionsSection
-          transactions={transactions}
+          transactions={visibleTransactions}
           accounts={overview.accounts}
+          selectedAccountId={accountId}
           plans={plans}
           copy={copy}
           onSaved={() => void reload()}
@@ -517,23 +565,23 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
 
       <section className="space-y-3">
         <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-neutral-800">{copy.accountsTitle}</h2>
-          <p className="max-w-2xl text-sm text-neutral-600">{copy.accountsHint}</p>
-        </div>
-        <AccountsTable accounts={overview.accounts} copy={copy} />
-      </section>
-
-      <section className="space-y-3">
-        <div className="space-y-1">
           <h2 className="text-lg font-semibold text-neutral-800">{copy.costTitle}</h2>
           <p className="max-w-2xl text-sm text-neutral-600">{copy.costHint}</p>
         </div>
-        <LlmCallsTable calls={overview.llmCalls} copy={copy} />
+        {hasAccount ? (
+          <LlmCallsTable calls={visibleCalls} copy={copy} />
+        ) : (
+          <p className="text-sm text-neutral-500">{copy.noAccountHint}</p>
+        )}
       </section>
 
       <section className="space-y-3">
         <h2 className="text-lg font-semibold text-neutral-800">{copy.txTitle}</h2>
-        <CreditTxTable rows={overview.creditTransactions} copy={copy} />
+        {hasAccount ? (
+          <CreditTxTable rows={visibleCreditTransactions} copy={copy} />
+        ) : (
+          <p className="text-sm text-neutral-500">{copy.noAccountHint}</p>
+        )}
       </section>
     </div>
   );

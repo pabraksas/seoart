@@ -13,8 +13,12 @@ import { formatCost, formatDelta, formatMoment, isUuid } from '@/lib/admin-data'
 import { fill, transactionErrorText, type AdminCopy } from '@/lib/admin-copy';
 
 interface Props {
+  /** Транзакции выбранного аккаунта: список фильтрует родитель. */
   readonly transactions: readonly BillingTxView[];
+  /** Все аккаунты — нужны только для подписей строк (почты). */
   readonly accounts: readonly AccountView[];
+  /** Аккаунт, выбранный поиском: он же адресат новой заявки. */
+  readonly selectedAccountId: string;
   readonly plans: readonly PlanAdminView[];
   readonly copy: AdminCopy;
   /**
@@ -55,10 +59,16 @@ const STATUS_TONE: Record<BillingTransactionStatus, string> = {
  * в базу, а не то, что мы отправили. Повторное подтверждение отвечает 200 с
  * `result: 'duplicate'` — это не ошибка, и мы говорим об своими словами.
  */
-export function TransactionsSection({ transactions, accounts, plans, copy, onSaved }: Props) {
+export function TransactionsSection({
+  transactions,
+  accounts,
+  selectedAccountId,
+  plans,
+  copy,
+  onSaved,
+}: Props) {
   const txCopy = copy.transactions;
 
-  const [accountId, setAccountId] = useState(accounts[0]?.id ?? '');
   const [kind, setKind] = useState<BillingTransactionKind>('credits');
   const [credits, setCredits] = useState('10');
   const [planId, setPlanId] = useState(plans[0]?.id ?? '');
@@ -75,11 +85,13 @@ export function TransactionsSection({ transactions, accounts, plans, copy, onSav
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const accountNames = useMemo(
-    () => new Map(accounts.map((account) => [account.id, account.name])),
+  /** Подпись аккаунта — почта: доменов (`accounts.name`) у нас несколько одинаковых. */
+  const accountLabels = useMemo(
+    () => new Map(accounts.map((account) => [account.id, account.email])),
     [accounts],
   );
   const planNames = useMemo(() => new Map(plans.map((plan) => [plan.id, plan.name])), [plans]);
+  const selected = accounts.find((account) => account.id === selectedAccountId);
 
   /** Только невыведенные заявки: по решённым решение принято и его не повторить. */
   const pending = useMemo(
@@ -88,21 +100,19 @@ export function TransactionsSection({ transactions, accounts, plans, copy, onSav
   );
 
   const nameOf = useCallback(
-    (id: string | null): string => (id === null ? '—' : (accountNames.get(id) ?? id)),
-    [accountNames],
+    (id: string | null): string => (id === null ? '—' : (accountLabels.get(id) ?? id)),
+    [accountLabels],
   );
 
-  // Аккаунты, тарифы и заявки приходят после гидратации: первоначальный выбор
-  // мог остаться пустым или указать на удалённую/решённую строку. Подставляем
-  // первую доступную, чтобы форму можно было отправить, не разворачивая список.
+  // Тарифы и заявки приходят после гидратации: первоначальный выбор мог
+  // остаться пустым или указать на удалённый план или решённую строку.
+  // Подставляем первый доступный, чтобы форму можно было отправить, не
+  // разворачивая список.
   useEffect(() => {
-    setAccountId((current) =>
-      accounts.some((account) => account.id === current) ? current : (accounts[0]?.id ?? ''),
-    );
     setPlanId((current) =>
       plans.some((plan) => plan.id === current) ? current : (plans[0]?.id ?? ''),
     );
-  }, [accounts, plans]);
+  }, [plans]);
 
   useEffect(() => {
     setDecisionId((current) =>
@@ -117,7 +127,7 @@ export function TransactionsSection({ transactions, accounts, plans, copy, onSav
    * — тариф. Остальное чинит сервер: он же и решает, что такое «корректно».
    */
   const canCreate =
-    isUuid(accountId) &&
+    isUuid(selectedAccountId) &&
     (kind === 'credits' ? credits.trim() !== '' : planId !== '') &&
     !creating;
   const canConfirm = isUuid(decisionId) && acting === null;
@@ -129,7 +139,7 @@ export function TransactionsSection({ transactions, accounts, plans, copy, onSav
     setError(null);
     setNotice(null);
     try {
-      const payload: Record<string, unknown> = { accountId, kind };
+      const payload: Record<string, unknown> = { accountId: selectedAccountId, kind };
       const creditsText = credits.trim();
       if (creditsText !== '') {
         payload['credits'] = creditsText;
@@ -160,7 +170,7 @@ export function TransactionsSection({ transactions, accounts, plans, copy, onSav
         return;
       }
       setNotice(
-        fill(txCopy.created, { name: nameOf(accountId), kind: txCopy.kinds[kind] }),
+        fill(txCopy.created, { name: nameOf(selectedAccountId), kind: txCopy.kinds[kind] }),
       );
       setCredits('');
       setAmountUsd('');
@@ -242,7 +252,9 @@ export function TransactionsSection({ transactions, accounts, plans, copy, onSav
     <div className="space-y-4">
       <div className="overflow-x-auto rounded-xl border border-neutral-200 bg-white">
         {transactions.length === 0 ? (
-          <p className="p-6 text-sm text-neutral-500">{txCopy.empty}</p>
+          <p className="p-6 text-sm text-neutral-500">
+            {selected === undefined ? copy.noAccountHint : txCopy.empty}
+          </p>
         ) : (
           <table className="w-full text-sm">
             <thead className="border-b border-neutral-200 bg-neutral-50 text-neutral-500">
@@ -343,21 +355,20 @@ export function TransactionsSection({ transactions, accounts, plans, copy, onSav
         </h3>
         <p className="text-sm text-neutral-600 sm:col-span-2">{txCopy.createHint}</p>
 
-        <label className="space-y-1 text-sm">
+        <div className="space-y-1 text-sm">
           <span className="font-medium text-neutral-800">{txCopy.accountLabel}</span>
-          <select
-            value={accountId}
-            onChange={(event) => setAccountId(event.target.value)}
-            className={fieldClass}
+          <p
+            className={`mt-1 block w-full rounded-md border px-3 py-2 ${
+              selected === undefined
+                ? 'border-dashed border-neutral-300 bg-neutral-50 text-neutral-400'
+                : 'border-neutral-200 bg-neutral-50 text-neutral-900'
+            }`}
           >
-            <option value="">—</option>
-            {accounts.map((account) => (
-              <option key={account.id} value={account.id}>
-                {account.name} · {account.credits}
-              </option>
-            ))}
-          </select>
-        </label>
+            {selected === undefined
+              ? copy.noAccountHint
+              : `${selected.email} · ${selected.credits}`}
+          </p>
+        </div>
 
         <label className="space-y-1 text-sm">
           <span className="font-medium text-neutral-800">{txCopy.kindLabel}</span>

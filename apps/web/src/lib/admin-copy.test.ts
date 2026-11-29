@@ -402,3 +402,78 @@ describe('transactionErrorText: отказы по заявкам по-челов
     }
   });
 });
+
+describe('поиск аккаунта и его карточка', () => {
+  it('каждая строка поиска и карточки заполнена на обеих локалях', () => {
+    for (const locale of LOCALES) {
+      const { accountPicker, accountCard, noAccountHint } = getAdminCopy(locale);
+      for (const text of [...Object.values(accountPicker), ...Object.values(accountCard)]) {
+        expect(text.trim().length).toBeGreaterThan(0);
+      }
+      expect(noAccountHint.trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it('en и ru различаются в каждой новой строке', () => {
+    const en = getAdminCopy('en');
+    const ru = getAdminCopy('ru');
+    for (const key of Object.keys(en.accountPicker)) {
+      expect(ru.accountPicker[key as keyof typeof en.accountPicker]).not.toBe(
+        en.accountPicker[key as keyof typeof en.accountPicker],
+      );
+    }
+    for (const key of Object.keys(en.accountCard)) {
+      expect(ru.accountCard[key as keyof typeof en.accountCard]).not.toBe(
+        en.accountCard[key as keyof typeof en.accountCard],
+      );
+    }
+    expect(ru.noAccountHint).not.toBe(en.noAccountHint);
+  });
+
+  it('ru не копирует английские слова в новых строках', () => {
+    const ru = getAdminCopy('ru');
+    for (const text of [...Object.values(ru.accountPicker), ...Object.values(ru.accountCard)]) {
+      expect(text).toMatch(/[А-Яа-яЁё]/u);
+    }
+  });
+
+  it('подстановки `{count}` и `{email}` на месте и собираются в строку', () => {
+    for (const locale of LOCALES) {
+      const { accountPicker } = getAdminCopy(locale);
+      expect(accountPicker.found).toContain('{count}');
+      expect(accountPicker.selected).toContain('{email}');
+
+      const found = fill(accountPicker.found, { count: 3 });
+      expect(found).not.toContain('{');
+      expect(found).toContain('3');
+
+      const selected = fill(accountPicker.selected, {
+        email: 'test+pavel.abraksas@gmail.com',
+      });
+      expect(selected).toContain('test+pavel.abraksas@gmail.com');
+      expect(selected).not.toContain('{');
+    }
+  });
+
+  it('подсказка «нет аккаунта» — свои слова, а не код ошибки и не пустота', () => {
+    for (const locale of LOCALES) {
+      const copy = getAdminCopy(locale);
+      expect(copy.noAccountHint).not.toBe(copy.errors.accountId);
+      expect(copy.noAccountHint).not.toBe(copy.accountCard.empty);
+      expect(copy.accountCard.empty).not.toBe(copy.accountCard.title);
+    }
+  });
+
+  it('метки карточки различаются: почту, имя и id не назвать одним словом', () => {
+    for (const locale of LOCALES) {
+      const { accountCard } = getAdminCopy(locale);
+      const labels = [
+        accountCard.emailLabel,
+        accountCard.nameLabel,
+        accountCard.idLabel,
+        accountCard.policyLabel,
+      ];
+      expect(new Set(labels).size).toBe(labels.length);
+    }
+  });
+});
