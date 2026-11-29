@@ -11,3 +11,4 @@ export * from './keys';
 export * from './credentials';
 export * from './custom-tools';
 export * from './pseo';
+export * from './scheduler';

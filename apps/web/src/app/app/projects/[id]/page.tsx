@@ -2,8 +2,11 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 
 import { getDb } from '@seobot/db';
+import { NextRunTimer } from '@/components/project/next-run-timer';
 import { EstimateBlock } from '@/components/usage/estimate-block';
-import { getDictionary } from '@/lib/i18n';
+import { getCountdownCopy } from '@/lib/countdown-copy';
+import { getDictionary, getLocale } from '@/lib/i18n';
+import { loadSchedulerTickState } from '@/lib/scheduler-state';
 import { requireActor } from '@/lib/session';
 import {
   articleStatusKey,
@@ -69,6 +72,7 @@ export default async function ProjectPage({
   // Баннер «после действия»: статус приходит в URL, не в сессии, поэтому
   // читаем параметр и показываем ровно один баннер — приоритет ошибке.
   const query = await searchParams;
+  const countdownCopy = getCountdownCopy(await getLocale(query));
   const first = (key: string): string | undefined => {
     const value = query[key];
     return Array.isArray(value) ? value[0] : value;
@@ -111,6 +115,14 @@ export default async function ProjectPage({
       </div>
     );
   }
+
+  // Состояние планировщика: «когда ближайший тик» пишет сам планировщик, web
+  // только читает. Отдельного API для этого нет — запрос идёт в ту же базу, что
+  // и остальная страница, и мимо проекта (404) мы сюда не заходим.
+  const tickState = await loadSchedulerTickState(db);
+  // Момент рендера: от него стартует отсчёт на сервере, а клиент потом сам
+  // ведёт часы (см. `NextRunTimer`).
+  const nowIso = new Date().toISOString();
 
   const ideas: IdeaRow[] = await db.$client`
     SELECT title, status
@@ -185,10 +197,15 @@ export default async function ProjectPage({
         </div>
         <div className="space-y-1">
           <dt className="text-sm text-neutral-500">{copy.nextRunLabel}</dt>
-          <dd className="font-medium text-neutral-900">
-            {project.next_run_at === null
-              ? '—'
-              : formatDate(project.next_run_at)}
+          {/* Две строки: слот статьи (с обратным отсчётом) и ближайший тик
+              планировщика — из `scheduler_state`, не из округлённого интервала. */}
+          <dd>
+            <NextRunTimer
+              nextRunAt={project.next_run_at}
+              nextTickAt={tickState.nextTickAt}
+              nowIso={nowIso}
+              copy={countdownCopy}
+            />
           </dd>
         </div>
         <div className="space-y-1">

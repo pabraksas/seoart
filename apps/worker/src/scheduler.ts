@@ -29,6 +29,13 @@
  * Интервал читается из `SCHEDULER_TICK_MS` (по умолчанию 15 минут) и берётся
  * напрямую из `process.env`: в строгой схеме окружения (`getEnv()`) переменной
  * нет, а пакеты править нельзя.
+ *
+ * Плюс к этому каждый тик оставляет в базе «сердцебиение» — строку
+ * `scheduler_state` (последний тик, обещанный следующий, фактический интервал).
+ * Запись происходит до разбора проектов и независимо от итога тика: пустой
+ * тик, пропущенный из-за наложения и тик, развалившийся с ошибкой, — всё это
+ * тики, и страница проекта должна показывать по ним честный обратный отсчёт, а
+ * не дату из вчерашнего запуска.
  */
 
 import {
@@ -39,6 +46,7 @@ import {
   type BudgetPolicy,
 } from '@seobot/shared';
 import type { EnvSource } from '@seobot/shared';
+import type { Db } from '@seobot/db';
 import type { Queue } from 'bullmq';
 import {
   budgetDecision,
@@ -119,6 +127,100 @@ export function schedulerTickMs(source: EnvSource = process.env): number {
   return value;
 }
 
+/**
+ * Что планировщик сообщает о себе в `scheduler_state` после каждого тика.
+ *
+ * Три числа, и все три — про планировщик, а не про проекты: страница проекта
+ * показывает по ним «ближайший тик будет через N минут» и должна врать ровно
+ * настолько, насколько соврал сам тикер.
+ */
+export interface SchedulerTickState {
+  /** Момент тика. */
+  readonly lastTickAt: Date;
+  /** До какого момента ждём следующий тик: `lastTickAt + intervalMs`. */
+  readonly nextTickAt: Date;
+  /** Фактический интервал тика — тот, что читается из `SCHEDULER_TICK_MS`. */
+  readonly intervalMs: number;
+}
+
+/** Записать состояние тика в базу. */
+export type TickStateRecorder = (state: SchedulerTickState) => Promise<void>;
+
+/**
+ * Состояние тика из «сейчас» и интервала.
+ *
+ * Отдельная чистая функция потому, что здесь единственное место, где из
+ * интервала получается дата: rounding, часовой пояс и «а не назад ли считать»
+ * проверяются тестом без базы и без таймера.
+ */
+export function schedulerTickState(at: Date, intervalMs: number): SchedulerTickState {
+  return {
+    lastTickAt: at,
+    nextTickAt: new Date(at.getTime() + intervalMs),
+    intervalMs,
+  };
+}
+
+/**
+ * Писатель состояния в таблицу `scheduler_state`.
+ *
+ * Один ряд с ключом `main`: `INSERT ... ON CONFLICT DO UPDATE`, поэтому строка
+ * появляется на первом же тике и дальше только обновляется. `updated_at`
+ * проставляется в SQL явно: drizzle подставляет его лишь в своих builder-запросах,
+ * а здесь сырой tagged template (см. шапку `repository.ts`).
+ *
+ * Дата берётся из `${...}` — postgres.js передаёт их параметром запроса, так что
+ * формат задаёт драйвер, а не склейка строк. В параметр уходит ISO-строка, а не
+ * объект `Date`: postgres.js 4 сериализует `Date` как строку и на `timestamptz`
+ * это не проходит, а `::timestamptz` снимает последнее сомнение в типе.
+ */
+export function createTickStateWriter(client: Db['$client']): TickStateRecorder {
+  return async (state: SchedulerTickState): Promise<void> => {
+    await client`
+      INSERT INTO scheduler_state (id, last_tick_at, next_tick_at, interval_ms, created_at, updated_at)
+      VALUES (
+        'main',
+        ${state.lastTickAt.toISOString()}::timestamptz,
+        ${state.nextTickAt.toISOString()}::timestamptz,
+        ${state.intervalMs},
+        NOW(),
+        NOW()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        last_tick_at = EXCLUDED.last_tick_at,
+        next_tick_at = EXCLUDED.next_tick_at,
+        interval_ms = EXCLUDED.interval_ms,
+        updated_at = NOW()
+    `;
+  };
+}
+
+/**
+ * Записать состояние тика и не позволить этой записи сломать тик.
+ *
+ * Планировщик пришёл из другой задачи — публиковать статьи; если база в эту
+ * секунду недоступна, клиент теряет минуту обратного отсчёта, а не автопилот.
+ * Поэтому ошибка только логируется.
+ */
+async function recordTickState(
+  ports: SchedulerPorts,
+  at: Date,
+  intervalMs: number,
+): Promise<void> {
+  const recorder = ports.recordTickState;
+  if (recorder === undefined) {
+    return;
+  }
+
+  try {
+    await recorder(schedulerTickState(at, intervalMs));
+  } catch (error: unknown) {
+    const errorLog =
+      ports.errorLog ?? ((message: string): void => console.error(message));
+    errorLog(`scheduler: не записал состояние тика: ${describeError(error)}`);
+  }
+}
+
 /** Зависимости одного тика. */
 export interface SchedulerPorts {
   readonly repo: SchedulerRepository;
@@ -146,6 +248,14 @@ export interface SchedulerPorts {
    * и прогоны без ключей модели.
    */
   readonly ideation?: IdeationJobPorts;
+  /**
+   * Запись «сердцебиения» в `scheduler_state` (см. `createTickStateWriter`).
+   *
+   * Поля нет — не пишем: так устроены тесты и dry-прогоны без базы. Ошибка
+   * записи не прерывает тик: планирование важнее отсчёта на странице, а
+   * молчаливо проглоченная ошибка — нет, она уходит в `errorLog`.
+   */
+  readonly recordTickState?: TickStateRecorder;
 }
 
 /** Чем закончился разбор одного проекта. */
@@ -569,13 +679,24 @@ export async function runScheduledGeneration(ports: SchedulerPorts): Promise<num
  * Тик ходит в базу и в Redis и вполне может оказаться дольше интервала; два
  * одновременных тика удвоили бы нагрузку, а `next_run_at` уже защищает от
  * двойных статей — но предупреждение в логе полезнее, чем молчаливая гонка.
+ *
+ * Состояние в `scheduler_state` пишется ДО того, как стало ясно, состоится ли
+ * разбор проектов: пропущенный из-за наложения тик — всё равно тик, и
+ * обещанный в нём следующий тик честнее вчерашней даты. `intervalMs` — тот же,
+ * что у `startScheduler`: расхождение было бы видно на странице как отсчёт,
+ * который никогда не сходится.
  */
-export function createTickHandler(ports: SchedulerPorts): (at: Date) => void {
+export function createTickHandler(
+  ports: SchedulerPorts,
+  intervalMs: number = DEFAULT_SCHEDULER_TICK_MS,
+): (at: Date) => void {
   let running = false;
   const errorLog =
     ports.errorLog ?? ((message: string): void => console.error(message));
 
   return (at: Date): void => {
+    void recordTickState(ports, at, intervalMs);
+
     if (running) {
       errorLog('scheduler: предыдущий тик ещё выполняется — этот пропускаю');
       return;
@@ -625,7 +746,15 @@ function main(): void {
 
   const stopTicker = startScheduler(
     tickMs,
-    createTickHandler({ repo: runtime.repo, queue, ideation: runtime.ideationPorts }),
+    createTickHandler(
+      {
+        repo: runtime.repo,
+        queue,
+        ideation: runtime.ideationPorts,
+        recordTickState: createTickStateWriter(runtime.db.$client),
+      },
+      tickMs,
+    ),
   );
 
   let stopping = false;
