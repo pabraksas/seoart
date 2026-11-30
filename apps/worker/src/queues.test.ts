@@ -179,13 +179,32 @@ describe('очередь генерации статьи', () => {
     expect(articleJobId('a-2')).not.toBe(articleJobId('a-1'));
   });
 
-  it('статьи нет — процессор возвращает skipped, а не бросает', async () => {
+  it('статьи нет, попытки есть — процессор бросает, BullMQ повторит задачу', async () => {
+    const processor = createArticleGenerateProcessor(
+      fakePorts(failingRun('до модели дело не дошло'), emptyRepo()),
+    );
+
+    // Раньше эта ветка возвращала `skipped`, и статья оставалась в `generating`
+    // навсегда: «статьи нет» на первой попытке — почти всегда чтение, не
+    // успевшее за записью.
+    await expect(
+      processor(
+        fakeGenerateJob({ articleId: 'a-1', projectId: 'p-1' }, { attemptsMade: 0, attempts: 3 }),
+        '',
+      ),
+    ).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('статьи нет на последней попытке — skipped: удалённую статью не повторяем', async () => {
     const processor = createArticleGenerateProcessor(
       fakePorts(failingRun('до модели дело не дошло'), emptyRepo()),
     );
 
     await expect(
-      processor(fakeGenerateJob({ articleId: 'a-1', projectId: 'p-1' }, {}), ''),
+      processor(
+        fakeGenerateJob({ articleId: 'a-1', projectId: 'p-1' }, { attemptsMade: 2, attempts: 3 }),
+        '',
+      ),
     ).resolves.toMatchObject({ status: 'skipped', reason: 'not_found' });
   });
 

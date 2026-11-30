@@ -9,6 +9,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type {
+  LlmUsage,
   PipelineArtifacts,
   PipelineContext,
   PipelineDeps,
@@ -220,6 +221,69 @@ describe('обработчик генерации: решение о запус�
       reason: 'unknown_status',
     });
     expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe('обработчик генерации: «статьи нет» и попытки', () => {
+  /** Порты, где статьи нет в базе. */
+  function missingArticlePorts() {
+    const run = vi.fn(succeedWith(fakeArtifacts()));
+    return createPorts(null, run);
+  }
+
+  it('попытки ещё есть — бросаем retryable AppError, чтобы BullMQ повторил', async () => {
+    const { ports, calls } = missingArticlePorts();
+
+    await expect(
+      processArticleGenerate({ articleId: 'article-1', attempt: 1, maxAttempts: 3 }, ports),
+    ).rejects.toMatchObject({ name: 'AppError', code: 'not_found' });
+
+    expect(calls).toEqual([]);
+  });
+
+  it('предпоследняя попытка тоже повторяется: чтение могло отстать', async () => {
+    const { ports } = missingArticlePorts();
+
+    await expect(
+      processArticleGenerate({ articleId: 'article-1', attempt: 2, maxAttempts: 3 }, ports),
+    ).rejects.toThrowError(/не найдена/);
+  });
+
+  it('последняя попытка — штатный skipped, без исключения', async () => {
+    const { ports } = missingArticlePorts();
+
+    await expect(
+      processArticleGenerate({ articleId: 'article-1', attempt: 3, maxAttempts: 3 }, ports),
+    ).resolves.toMatchObject({ status: 'skipped', reason: 'not_found' });
+  });
+
+  it('maxAttempts не передан — пропуск сразу: вызывающий код повторять не просил', async () => {
+    const { ports } = createPorts(null, vi.fn(succeedWith(fakeArtifacts())));
+
+    await expect(
+      processArticleGenerate({ articleId: 'article-1', attempt: 1 }, ports),
+    ).resolves.toMatchObject({ status: 'skipped', reason: 'not_found' });
+  });
+
+  it('в детали ошибки попадают статья и номер попытки — по ним читают лог очереди', async () => {
+    const { ports } = missingArticlePorts();
+
+    await expect(
+      processArticleGenerate({ articleId: 'article-1', attempt: 1, maxAttempts: 3 }, ports),
+    ).rejects.toMatchObject({
+      details: { articleId: 'article-1', attempt: 1, maxAttempts: 3, reason: 'not_found' },
+    });
+  });
+
+  it('повтор не списывает и не возвращает кредит: до репозитория дело не дошло', async () => {
+    const { ports, calls } = missingArticlePorts();
+
+    await expect(
+      processArticleGenerate({ articleId: 'article-1', attempt: 1, maxAttempts: 3 }, ports),
+    ).rejects.toThrow();
+    await processArticleGenerate({ articleId: 'article-1', attempt: 3, maxAttempts: 3 }, ports);
+
+    expect(methodsOf(calls)).toEqual([]);
   });
 });
 
@@ -502,6 +566,139 @@ describe('клиентская цена в журнале обращений к 
     await processArticleGenerate({ articleId: 'article-1' }, ports);
 
     expect(calls.some((call) => call.method === 'insertLlmCalls')).toBe(false);
+  });
+});
+
+describe('атрибуция модели в llm_calls после fallback', () => {
+  /** Прогон с одним шагом и произвольным списком обращений к модели. */
+  function runWithRows(usage: readonly LlmUsage[]): RunFn {
+    return async (_context, _deps, hooks) => {
+      await hooks?.onStepFinish?.({
+        step: 'write',
+        status: 'succeeded',
+        durationMs: 100,
+        usage,
+      });
+      return fakeResult(fakeArtifacts());
+    };
+  }
+
+  function rowsOf(calls: readonly RepoCall[]): Array<Record<string, unknown>> {
+    return (argOf(calls, 'insertLlmCalls') ?? []) as Array<Record<string, unknown>>;
+  }
+
+  it('fallback на платную модель: id из ответа провайдера, цена и наценка по нему', async () => {
+    // Живой прогон: запрошена бесплатная сильная модель, ответила платная
+    // запасная. Строка обязана остаться под платной — иначе биллинг её обнулит.
+    const { ports, calls } = createPorts(
+      fakeArticle(),
+      runWithRows([
+        {
+          promptTokens: 11_024,
+          completionTokens: 6_811,
+          costUsd: 0.005464,
+          model: 'deepseek/deepseek-v4.1-flash-1017',
+        },
+      ]),
+      {
+        modelLabel: () => 'baidu/ernie-5.5-flash-preview:free',
+        markupPercent: 20,
+      },
+    );
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    const rows = rowsOf(calls);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      model: 'deepseek/deepseek-v4.1-flash-1017',
+      usage: { promptTokens: 11_024, completionTokens: 6_811, costUsd: 0.005464 },
+      clientCostUsd: 0.006557,
+      markupPercent: 20,
+    });
+  });
+
+  it('fallback на бесплатную модель: цену обнуляет реально ответившая модель, а не подпись шага', async () => {
+    // Обратная ситуация: шаги запрошены платные, ответила бесплатная запасная.
+    const { ports, calls } = createPorts(
+      fakeArticle(),
+      runWithRows([
+        { promptTokens: 900, completionTokens: 100, costUsd: 0, model: 'particle-ai/particle-1:free' },
+      ]),
+      { modelLabel: () => 'anthropic/claude-sonnet-4.5', markupPercent: 20 },
+    );
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(rowsOf(calls)[0]).toMatchObject({
+      model: 'particle-ai/particle-1:free',
+      clientCostUsd: 0,
+      markupPercent: 0,
+    });
+  });
+
+  it('учёт без model — прежний fallback на подпись шага (обратная совместимость)', async () => {
+    const { ports, calls } = createPorts(
+      fakeArticle(),
+      runWithRows([{ promptTokens: 1000, completionTokens: 250, costUsd: 0.5 }]),
+      { modelLabel: () => 'baidu/ernie-5.5-flash-preview:free', markupPercent: 20 },
+    );
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(rowsOf(calls)[0]).toMatchObject({
+      model: 'baidu/ernie-5.5-flash-preview:free',
+      clientCostUsd: 0,
+      markupPercent: 0,
+    });
+  });
+
+  it('несколько обращений в одном шаге: у каждой строки своя модель и своя цена', async () => {
+    const { ports, calls } = createPorts(
+      fakeArticle(),
+      runWithRows([
+        { promptTokens: 1000, completionTokens: 250, costUsd: 0.001, model: 'deepseek/deepseek-v4.1-flash-1017' },
+        { promptTokens: 200, completionTokens: 50, costUsd: 0, model: 'recursive/flint-v1.0:free' },
+        { promptTokens: 10, completionTokens: 5, costUsd: 0.25 },
+      ]),
+      { modelLabel: () => 'model-for-write', markupPercent: 20 },
+    );
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    const rows = rowsOf(calls);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatchObject({
+      model: 'deepseek/deepseek-v4.1-flash-1017',
+      clientCostUsd: 0.0012,
+      markupPercent: 20,
+    });
+    expect(rows[1]).toMatchObject({
+      model: 'recursive/flint-v1.0:free',
+      clientCostUsd: 0,
+      markupPercent: 0,
+    });
+    expect(rows[2]).toMatchObject({
+      model: 'model-for-write',
+      clientCostUsd: 0.3,
+      markupPercent: 20,
+    });
+  });
+
+  it('подпись шага запрашивается один раз, даже когда в шаге несколько вызовов модели', async () => {
+    const modelLabel = vi.fn((): string => 'model-for-write');
+    const { ports } = createPorts(
+      fakeArticle(),
+      runWithRows([
+        { promptTokens: 10, completionTokens: 5, costUsd: 0.01, model: 'a/one' },
+        { promptTokens: 10, completionTokens: 5, costUsd: 0.01, model: 'b/two' },
+      ]),
+      { modelLabel },
+    );
+
+    await processArticleGenerate({ articleId: 'article-1' }, ports);
+
+    expect(modelLabel).toHaveBeenCalledTimes(1);
   });
 });
 

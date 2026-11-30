@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import type { StepName } from '@seobot/agents';
 import { parseEnv, type Env, type EnvSource } from '@seobot/shared';
 
-import { buildPipelineDeps, llmModelChoice, llmModelLabel } from './deps';
+import { buildPipelineDeps, fallbackModelChain, llmModelChoice, llmModelLabel } from './deps';
 
 /** Минимальное корректное окружение + модели, отличные от дефолтов схемы. */
 function envWith(source: EnvSource = {}): Env {
@@ -38,9 +38,14 @@ describe('llmModelChoice: выбор моделей прогоном', () => {
     });
   });
 
-  it('обычный режим не трогает запасные модели: решает окружение', () => {
-    // `undefined`, а не пустой список: провайдер подставит OPENROUTER_MODEL_FALLBACKS.
-    expect(llmModelChoice(envWith()).fallbackModels).toBeUndefined();
+  it('обычный режим: цепочка = основная + 2 бесплатные + платный запасной', () => {
+    // Это же правило в провайдере ограничено `MAX_MODEL_ATTEMPTS = 4`: список
+    // запасных должен умещаться в четыре вызова, а не обрезаться на середине.
+    expect(llmModelChoice(envWith()).fallbackModels).toEqual([
+      'recursive/flint-v1.0:free',
+      'nvidia/nemotron-3.5-super-vl:free',
+      'deepseek/deepseek-v4.1-flash-1017',
+    ]);
   });
 
   it('freeOnly — обе модели бесплатные, из FREE_MODEL_*', () => {
@@ -50,18 +55,88 @@ describe('llmModelChoice: выбор моделей прогоном', () => {
     });
   });
 
-  it('freeOnly запрещает запасной путь пустым списком, а не undefined', () => {
-    const choice = llmModelChoice(envWith(), { freeOnly: true });
-    expect(choice.fallbackModels).toEqual([]);
+  it('freeOnly: вторая бесплатная модель пробуется, платная отрезана', () => {
+    expect(llmModelChoice(envWith(), { freeOnly: true }).fallbackModels).toEqual([
+      'recursive/flint-v1.0:free',
+      'nvidia/nemotron-3.5-super-vl:free',
+    ]);
   });
 
   it('freeOnly=false — тот же обычный режим, что и без опции', () => {
     expect(llmModelChoice(envWith(), { freeOnly: false })).toEqual(llmModelChoice(envWith()));
   });
 
-  it('незадавать платные модели не ломает сборку: ключей просто нет', () => {
+  it('незадавать платные модели не ломает сборка: ключей просто нет, запасные — на месте', () => {
     const env = envWith({ OPENROUTER_MODEL_STRONG: '', OPENROUTER_MODEL_FAST: '' });
-    expect(llmModelChoice(env)).toEqual({});
+    expect(llmModelChoice(env)).toEqual({
+      fallbackModels: [
+        'recursive/flint-v1.0:free',
+        'nvidia/nemotron-3.5-super-vl:free',
+        'deepseek/deepseek-v4.1-flash-1017',
+      ],
+    });
+  });
+});
+
+describe('fallbackModelChain: из чего состоит цепочка запасных', () => {
+  it('обычный режим: бесплатные из окружения, платный запасной в конце', () => {
+    const env = envWith({
+      OPENROUTER_MODEL_FALLBACKS: 'a/one:free,b/two:free',
+      OPENROUTER_PAID_FALLBACK: 'paid/three',
+    });
+
+    expect(fallbackModelChain(env)).toEqual(['a/one:free', 'b/two:free', 'paid/three']);
+  });
+
+  it('freeOnly: только :free, платный запасной не попадает даже по имени из env', () => {
+    const env = envWith({
+      // Оператор мог добавить платную модель в общий список — в режиме
+      // исчерпанного бюджета она всё равно не должна зваться.
+      OPENROUTER_MODEL_FALLBACKS: 'a/one:free,paid/two,c/three:free',
+      OPENROUTER_PAID_FALLBACK: 'paid/three',
+    });
+
+    expect(fallbackModelChain(env, { freeOnly: true })).toEqual(['a/one:free', 'c/three:free']);
+  });
+
+  it('пустой id платного запасного не добавляет в цепочку пустую модель', () => {
+    // Пустая строка в `.env` означает «не задано» и даёт default схемы, поэтому
+    // пустой id собираем вручную: проверка на случай обрезанного значения.
+    const env: Env = {
+      ...envWith({ OPENROUTER_MODEL_FALLBACKS: ' , ' }),
+      OPENROUTER_PAID_FALLBACK: '',
+    };
+
+    expect(fallbackModelChain(env)).toEqual([]);
+    expect(fallbackModelChain(env, { freeOnly: true })).toEqual([]);
+  });
+
+  it('дублей нет: платный запасной уже в списке — второй раз его не зовём', () => {
+    const env = envWith({
+      OPENROUTER_MODEL_FALLBACKS: 'a/one:free,shared/paid',
+      OPENROUTER_PAID_FALLBACK: 'shared/paid',
+    });
+
+    expect(fallbackModelChain(env)).toEqual(['a/one:free', 'shared/paid']);
+  });
+
+  it('повторы внутри списка схлопываются, порядок сохраняется', () => {
+    const env = envWith({
+      OPENROUTER_MODEL_FALLBACKS: 'a/one:free, a/one:free ,b/two:free',
+      OPENROUTER_PAID_FALLBACK: 'paid/three',
+    });
+
+    expect(fallbackModelChain(env)).toEqual(['a/one:free', 'b/two:free', 'paid/three']);
+  });
+
+  it('цепочка обычного режима всегда на один шаг длиннее бесплатной', () => {
+    const env = envWith();
+
+    const normal = fallbackModelChain(env);
+    const freeOnly = fallbackModelChain(env, { freeOnly: true });
+
+    expect(normal).toEqual([...freeOnly, env.OPENROUTER_PAID_FALLBACK]);
+    expect(normal.length - freeOnly.length).toBe(1);
   });
 });
 

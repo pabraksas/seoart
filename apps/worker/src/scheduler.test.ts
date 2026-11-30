@@ -32,6 +32,7 @@ import type {
   AccountBudget,
   DueProject,
   ExpectedArticleCost,
+  FailScheduledArticleResult,
   IdeaInsert,
   IdeationRepository,
   KeywordInsert,
@@ -173,16 +174,11 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
       throw options.scheduleError;
     }
     const origin = input.headlineId ?? input.ideaId ?? 'empty';
-    const result: ScheduleResult =
-      options.scheduleResult ?? { ok: true, articleId: `article-of-${origin}` };
-    if (!result.ok) {
-      // Как настоящая транзакция: отказ (нет кредита, слот перехвачен) — и
-      // постановка задачи не происходит вовсе.
-      return result;
-    }
-    await input.afterInsert(result.articleId);
-    return result;
+    return options.scheduleResult ?? { ok: true, articleId: `article-of-${origin}` };
   });
+  const failScheduledArticle = vi.fn(
+    async (): Promise<FailScheduledArticleResult> => ({ marked: true, refunded: true }),
+  );
 
   const repo = {
     dueProjects,
@@ -195,6 +191,7 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
     accountBudget: accountBudgetMock,
     expectedArticleCost,
     scheduleArticle,
+    failScheduledArticle,
   } as unknown as SchedulerRepository;
 
   return {
@@ -208,6 +205,7 @@ function createFakeRepo(options: FakeRepoOptions = {}) {
     accountBudget: accountBudgetMock,
     expectedArticleCost,
     scheduleArticle,
+    failScheduledArticle,
   };
 }
 
@@ -406,6 +404,148 @@ describe('тикер: проекты с наступившим слотом', ()
   });
 });
 
+/**
+ * Псевдобаза с «видимостью строк» — для проверки порядка «коммит → очередь».
+ *
+ * `scheduleArticle` имитирует транзакцию: строка статьи появляется для
+ * чужих соединений (а воркер читает базу своим пулом) только в момент, когда
+ * промис метода разрешился, то есть после COMMIT. Все значимые события
+ * складываются в `events`, и по ним видно, в каком порядке что случилось.
+ *
+ * Ровно эта последовательность и была сломана: задача уходила в Redis внутри
+ * транзакции, воркер стартовал через 21 мс, не видел строку и писал
+ * «статьи нет … пропускаю».
+ */
+function createCommitOrderRig(options: { readonly queueError?: Error } = {}) {
+  const articleId = 'article-race';
+  const events: string[] = [];
+  const visible = new Set<string>();
+
+  const scheduleArticle = vi.fn(async (): Promise<ScheduleResult> => {
+    // Один тик цикла событий — как сетевой往返 до Postgres до COMMIT.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    visible.add(articleId);
+    events.push('commit');
+    return { ok: true, articleId };
+  });
+
+  const failScheduledArticle = vi.fn(async (): Promise<FailScheduledArticleResult> => {
+    events.push('compensation');
+    visible.delete(articleId);
+    return { marked: true, refunded: true };
+  });
+
+  const repo = {
+    dueProjects: vi.fn(async () => [dueProject()]),
+    unslottedProjects: vi.fn(async () => []),
+    setFirstRunAt: vi.fn(async () => true),
+    nextPlannedHeadline: vi.fn(async () => null),
+    nextPlannedIdea: vi.fn(async () => plannedIdea()),
+    takenSlugs: vi.fn(async () => []),
+    shiftNextRun: vi.fn(async () => undefined),
+    accountBudget: vi.fn(async () => accountBudget()),
+    expectedArticleCost: vi.fn(async () => expectedCost()),
+    scheduleArticle,
+    failScheduledArticle,
+  } as unknown as SchedulerRepository;
+
+  const add = vi.fn(async () => {
+    if (options.queueError !== undefined) {
+      throw options.queueError;
+    }
+    events.push(visible.has(articleId) ? 'enqueue:статья_видна' : 'enqueue:статьи_нет');
+    return { id: `generate-${articleId}` };
+  });
+  const queue = {
+    add,
+    // «Задачи нет»: BullMQ бросает на отсутствующем id, и это штатный путь.
+    getJobState: vi.fn(async () => {
+      throw new Error('NotFoundKey');
+    }),
+    getJob: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+  } as unknown as ArticleQueue;
+
+  const { ports, logs } = createPorts(repo, queue);
+  return { repo, queue, ports, logs, events, add, scheduleArticle, failScheduledArticle };
+}
+
+describe('тикер: порядок «коммит → очередь» и компенсация', () => {
+  it('задача ставится после коммита: в момент постановки статья уже видна', async () => {
+    const rig = createCommitOrderRig();
+
+    await expect(runScheduledGeneration(rig.ports)).resolves.toBe(1);
+
+    // Единственно правильный порядок: сначала коммит, потом enqueue.
+    expect(rig.events).toEqual(['commit', 'enqueue:статья_видна']);
+  });
+
+  it('scheduleArticle не получает колбэк очереди: внутри транзакции enqueue невозможен', async () => {
+    const rig = createCommitOrderRig();
+
+    await runScheduledGeneration(rig.ports);
+
+    // Если в аргументах нет `afterInsert`, поставщик задачи физически не может
+    // позвать очередь изнутри транзакции.
+    expect(firstCall<ScheduleArticleInput>(rig.scheduleArticle)).toBeDefined();
+    expect(Object.keys(firstCall<ScheduleArticleInput>(rig.scheduleArticle) ?? {})).not.toContain(
+      'afterInsert',
+    );
+  });
+
+  it('очередь легла: статья → failed, кредит возвращён, тик не падает', async () => {
+    const rig = createCommitOrderRig({ queueError: new Error('redis лёг') });
+
+    await expect(tickProject(dueProject(), rig.ports)).resolves.toBe('enqueue_failed');
+
+    expect(rig.failScheduledArticle).toHaveBeenCalledTimes(1);
+    expect(rig.failScheduledArticle).toHaveBeenCalledWith('article-race', 'account-1');
+    expect(rig.events).toEqual(['commit', 'compensation']);
+
+    const text = rig.logs.join('\n');
+    expect(text).toContain('очередь не приняла задачу');
+    expect(text).toContain('статья → failed, кредит возвращен');
+  });
+
+  it('сорванная задача не считается поставленной: тик возвращает 0', async () => {
+    const rig = createCommitOrderRig({ queueError: new Error('redis лёг') });
+
+    await expect(runScheduledGeneration(rig.ports)).resolves.toBe(0);
+  });
+
+  it('компенсация тоже упала — пишем про зависшую статью, наружу не бросаем', async () => {
+    const rig = createCommitOrderRig({ queueError: new Error('redis лёг') });
+    rig.failScheduledArticle.mockRejectedValue(new Error('база легла'));
+
+    await expect(tickProject(dueProject(), rig.ports)).resolves.toBe('enqueue_failed');
+
+    const text = rig.logs.join('\n');
+    expect(text).toContain('компенсация НЕ прошла');
+    expect(text).toContain('нужен ручной разбор');
+  });
+
+  it('кредит возвращён не был — в логе это отдельная, читаемая строка', async () => {
+    const rig = createCommitOrderRig({ queueError: new Error('redis лёг') });
+    rig.failScheduledArticle.mockResolvedValue({ marked: true, refunded: false });
+
+    await tickProject(dueProject(), rig.ports);
+
+    expect(rig.logs.join('\n')).toContain('кредит не возвращен');
+  });
+
+  it('отказ транзакции (не хватило кредита) компенсацию не вызывает', async () => {
+    const { repo, failScheduledArticle } = createFakeRepo({
+      scheduleResult: { ok: false, reason: 'insufficient_credits' },
+    });
+    const { queue, add } = createFakeQueue();
+    const { ports } = createPorts(repo, queue);
+
+    await expect(runScheduledGeneration(ports)).resolves.toBe(0);
+
+    expect(add).not.toHaveBeenCalled();
+    expect(failScheduledArticle).not.toHaveBeenCalled();
+  });
+});
+
 describe('тикер: штатные пропуски', () => {
   it('нет идей — слот сдвигаем, задачу не ставим, в логе причина', async () => {
     const { repo, scheduleArticle, shiftNextRun } = createFakeRepo({ idea: null });
@@ -527,10 +667,10 @@ describe('тикер: онбординг идей', () => {
       dueProject({ id: 'project-bad', siteUrl: 'https://bad.example/' }),
       dueProject({ id: 'project-good', siteUrl: 'https://good.example/' }),
     ];
-    const scheduleArticle = vi.fn(async (input: ScheduleArticleInput) => {
-      await input.afterInsert(`article-of-${input.ideaId}`);
-      return { ok: true as const, articleId: `article-of-${input.ideaId}` };
-    });
+    const scheduleArticle = vi.fn(async (input: ScheduleArticleInput) => ({
+      ok: true as const,
+      articleId: `article-of-${input.ideaId}`,
+    }));
     const repo = {
       dueProjects: vi.fn(async () => projects),
       unslottedProjects: vi.fn(async () => []),
@@ -575,13 +715,12 @@ describe('тикер: устойчивость', () => {
   it('ошибка одного проекта не мешает второму', async () => {
     const projects = [dueProject({ id: 'project-bad' }), dueProject({ id: 'project-good' })];
     let attempts = 0;
-    const scheduleArticle = vi.fn(async (input: ScheduleArticleInput) => {
+    const scheduleArticle = vi.fn(async (): Promise<ScheduleResult> => {
       attempts += 1;
       if (attempts === 1) {
         throw new Error('redis лёг');
       }
-      await input.afterInsert('article-2');
-      return { ok: true as const, articleId: 'article-2' };
+      return { ok: true, articleId: 'article-2' };
     });
     const repo = {
       dueProjects: vi.fn(async () => projects),
@@ -949,14 +1088,20 @@ describe('planned-headline как тема тика', () => {
     expect(secondInput).not.toHaveProperty('headlineId');
   });
 
-  it('ошибка постановки в очередь: транзакция откатывается, статья не остаётся', async () => {
-    const { repo } = createFakeRepo({ headline: plannedHeadline() });
+  it('ошибка постановки в очередь: статья не зависает — failed, кредит возвращён', async () => {
+    const { repo, failScheduledArticle } = createFakeRepo({ headline: plannedHeadline() });
     const { queue, add } = createFakeQueue();
     add.mockRejectedValueOnce(new Error('redis down'));
     const { ports, logs } = createPorts(repo, queue);
 
-    await expect(tickProject(dueProject(), ports)).rejects.toThrow('redis down');
+    // Раньше здесь был `rejects`: исключение из очереди откатывало транзакцию.
+    // Теперь транзакция уже-committed (иначе воркер успевал увидеть «статьи
+    // нет»), поэтому отказ очереди компенсируется явно.
+    await expect(tickProject(dueProject(), ports)).resolves.toBe('enqueue_failed');
+
+    expect(failScheduledArticle).toHaveBeenCalledTimes(1);
     expect(logs.join('\n')).not.toContain('поставлена задача');
+    expect(logs.join('\n')).toContain(' redis down');
   });
 
   it('ошибка одного проекта не останавливает остальной тик: второй проект получает задачу', async () => {

@@ -187,12 +187,20 @@ export interface ScheduleArticleInput {
   readonly nextRunAt: Date;
   /** Момент тика: по нему сверяется актуальность слота. */
   readonly at: Date;
+}
+
+/**
+ * Исход компенсации «статья закоммичена, а задачи нет» (см.
+ * `failScheduledArticle`).
+ */
+export interface FailScheduledArticleResult {
   /**
-   * Постановка задачи в очередь. Вызывается внутри транзакции: не встанет
-   * задача без списанного кредита и не спишется кредит без задачи
-   * (инвариант раздела 7 дизайна).
+   * Перевёл ли ЭТОТ вызов строку статьи в `failed`: `false` — строка уже не
+   * `generating` (компенсацию вызвали второй раз или генерация завершилась сама).
    */
-  readonly afterInsert: (articleId: string) => Promise<void>;
+  readonly marked: boolean;
+  /** Вернул ли ЭТОТ вызов кредит: `false` — списания нет или его уже вернули. */
+  readonly refunded: boolean;
 }
 
 /** Всё, что читает и пишет обработчик генерации. */
@@ -283,8 +291,25 @@ export interface SchedulerRepository {
     accountId: string,
     limit?: number,
   ): Promise<ExpectedArticleCost>;
-  /** Кредит + статья + идея + следующий слот + задача — одной транзакцией. */
+  /**
+   * Кредит + статья + идея + следующий слот — одной транзакцией.
+   *
+   * Задачу в очередь планировщик ставит сам, СРАЗУ ПОСЛЕ возврата этого метода,
+   * то есть после коммита: внутри транзакции её не видно (статья ещё не
+   * закоммичена), и воркер успевал взять задачу за десятки миллисекунд и
+   * ответить «статьи нет» (гонка из живого лога: INSERT в 19:06:18.395, старт
+   * задачи в 19:06:18.416).
+   */
   scheduleArticle(input: ScheduleArticleInput): Promise<ScheduleResult>;
+  /**
+   * Компенсация провала постановки задачи: статья становится `failed`, кредит
+   * возвращается. Идемпотентна: повторный вызов ничего не начисляет и не
+   * трогает статью, которая вышла из `generating` (её уже обслуживает воркер).
+   */
+  failScheduledArticle(
+    articleId: string,
+    accountId: string,
+  ): Promise<FailScheduledArticleResult>;
 }
 
 /** Строка `keywords`, которую пишет онбординг. Ключ идемпотентности — `(project_id, phrase)`. */
@@ -336,6 +361,13 @@ export interface IdeationRepository {
 
 /** Репозиторий воркера: генерация + планировщик + онбординг. */
 export type Repository = GenerationRepository & SchedulerRepository & IdeationRepository;
+
+/**
+ * Причина в `articles.error` для статьи, которую не удалось поставить в
+ * очередь: строка читает человек, поэтому она про действие системы, а не про
+ * стек вызовов (техническая деталь остаётся в логе планировщика).
+ */
+export const SCHEDULE_ENQUEUE_FAILURE = 'не удалось поставить задачу генерации';
 
 /** Колонки `keywords` для пакетной вставки онбординга (порядок задаёт `sql()`-хелпер). */
 const KEYWORD_COLUMNS = ['project_id', 'phrase', 'intent', 'source', 'priority'] as const;
@@ -618,37 +650,90 @@ export function createRepository(db: Db): Repository {
     `;
   }
 
+  /**
+   * Транзакция postgres.js: колбэк `sql.begin` получает того же «клиента», но
+   * в рамках одной транзакции. Нужна, чтобы один и тот же возврат кредита
+   * работал и отдельно, и внутри большей транзакции (`failScheduledArticle`).
+   */
+  type SqlTransaction = Parameters<Parameters<typeof sql.begin>[1]>[0];
+
+  /**
+   * Возврат кредита внутри уже открытой транзакции.
+   *
+   * `false` — возвращать нечего: по этой статье нет не возвращенного списания
+   * (значит, его уже вернули на прошлой попытке или списания не было вовсе).
+   * Именно эта проверка делает возврат идемпотентным.
+   */
+  async function refundCreditIn(
+    tx: SqlTransaction,
+    input: { articleId: string; accountId: string },
+  ): Promise<boolean> {
+    // Сколько кредитов списано и не возвращено: списание даёт -1 (→ +1),
+    // возврат +1 (→ -1). Ноль — возвращать нечего, повторный возврат
+    // удвоил бы баланс.
+    const ledger: Array<Record<string, unknown>> = await tx`
+      SELECT COALESCE(SUM(-delta), 0) AS net
+      FROM credit_transactions
+      WHERE article_id = ${input.articleId}
+        AND reason IN ('spend', 'refund')
+    `;
+    if (toInt(ledger[0]?.['net']) <= 0) {
+      return false;
+    }
+
+    // Блокировка счёта: два параллельных возврата не должны прочитать
+    // один и тот же баланс до записи.
+    await tx`SELECT id FROM accounts WHERE id = ${input.accountId} FOR UPDATE`;
+    await tx`
+      INSERT INTO credit_transactions (account_id, delta, reason, article_id)
+      VALUES (${input.accountId}, 1, 'refund', ${input.articleId})
+    `;
+    await tx`
+      UPDATE accounts
+      SET credits = credits + 1, updated_at = NOW()
+      WHERE id = ${input.accountId}
+    `;
+    return true;
+  }
+
   async function refundCredit(input: {
     articleId: string;
     accountId: string;
   }): Promise<boolean> {
-    return sql.begin(async (tx) => {
-      // Сколько кредитов списано и не возвращено: списание даёт -1 (→ +1),
-      // возврат +1 (→ -1). Ноль — возвращать нечего, повторный возврат
-      // удвоил бы баланс.
-      const ledger: Array<Record<string, unknown>> = await tx`
-        SELECT COALESCE(SUM(-delta), 0) AS net
-        FROM credit_transactions
-        WHERE article_id = ${input.articleId}
-          AND reason IN ('spend', 'refund')
-      `;
-      if (toInt(ledger[0]?.['net']) <= 0) {
-        return false;
-      }
+    return sql.begin((tx) => refundCreditIn(tx, input));
+  }
 
-      // Блокировка счёта: два параллельных возврата не должны прочитать
-      // один и тот же баланс до записи.
-      await tx`SELECT id FROM accounts WHERE id = ${input.accountId} FOR UPDATE`;
-      await tx`
-        INSERT INTO credit_transactions (account_id, delta, reason, article_id)
-        VALUES (${input.accountId}, 1, 'refund', ${input.articleId})
+  /**
+   * Компенсация «статья закоммичена, а задачи в очереди нет».
+   *
+   * Планировщик ставит задачу после коммита (иначе воркер видел бы «статьи
+   * нет» раньше, чем статья стала видимой), и если очередь в этот момент
+   * недоступна, статья осталась бы в `generating` навсегда со списанным
+   * кредитом — ровно то, что случилось со статьёй `d524c059` в живом прогоне.
+   *
+   * Условие `status = 'generating'` делает метод идемпотентным и безопасным:
+   * второй вызов (или вызов уже после успеха/провала генерации) не трогает
+   * ни статус, ни кредиты — расчёт кредитами завернувшейся статьи ведёт
+   * только тот, кто перевёл её из `generating`.
+   */
+  async function failScheduledArticle(
+    articleId: string,
+    accountId: string,
+  ): Promise<FailScheduledArticleResult> {
+    return sql.begin(async (tx) => {
+      const marked: Array<Record<string, unknown>> = await tx`
+        UPDATE articles
+        SET status = 'failed',
+            error = ${SCHEDULE_ENQUEUE_FAILURE},
+            updated_at = NOW()
+        WHERE id = ${articleId} AND status = 'generating'
+        RETURNING id
       `;
-      await tx`
-        UPDATE accounts
-        SET credits = credits + 1, updated_at = NOW()
-        WHERE id = ${input.accountId}
-      `;
-      return true;
+      if (marked.length === 0) {
+        return { marked: false, refunded: false };
+      }
+      const refunded = await refundCreditIn(tx, { articleId, accountId });
+      return { marked: true, refunded };
     });
   }
 
@@ -1066,9 +1151,11 @@ export function createRepository(db: Db): Repository {
         WHERE id = ${input.projectId}
       `;
 
-      // Внутри транзакции (см. комментарий к `ScheduleArticleInput`):
-      // исключение от очереди откатывает и статью, и списание.
-      await input.afterInsert(id);
+      // Никакой постановки в очередь внутри транзакции: задача, поставленная
+      // до коммита, стартует раньше, чем статья становится видна другим
+      // соединениям (у воркера свой пул). За это отвечает вызывающий код —
+      // сразу после возврата из этой функции, с компенсацией через
+      // `failScheduledArticle`, если очередь не ответила.
       return { ok: true, articleId: id };
     });
   }
@@ -1249,6 +1336,7 @@ export function createRepository(db: Db): Repository {
     accountBudget,
     expectedArticleCost,
     scheduleArticle,
+    failScheduledArticle,
     plannedIdeasCount,
     existingIdeaTitles,
     existingKeywordPhrases,

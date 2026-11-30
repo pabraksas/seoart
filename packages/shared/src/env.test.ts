@@ -200,4 +200,28 @@ describe('parseEnv', () => {
 
     expect(env.OPENROUTER_MODEL_FALLBACKS).toEqual(['a/one:free', 'b/two:free']);
   });
+
+  it('платный запасной по умолчанию — дешёвый deepseek, id публичный', () => {
+    expect(parseEnv(validEnv()).OPENROUTER_PAID_FALLBACK).toBe('deepseek/deepseek-v4.1-flash-1017');
+    // Пустая строка — «не задано» (соглашение .env), то есть тот же дефолт.
+    expect(parseEnv({ ...validEnv(), OPENROUTER_PAID_FALLBACK: '' }).OPENROUTER_PAID_FALLBACK).toBe(
+      'deepseek/deepseek-v4.1-flash-1017',
+    );
+  });
+
+  it('платный запасной перезаписывается одной переменной', () => {
+    const env = parseEnv({ ...validEnv(), OPENROUTER_PAID_FALLBACK: 'vendor/paid-model' });
+
+    expect(env.OPENROUTER_PAID_FALLBACK).toBe('vendor/paid-model');
+  });
+
+  it('платный запасной не смешивается со списком бесплатных запасных', () => {
+    const env = parseEnv({ ...validEnv(), OPENROUTER_PAID_FALLBACK: 'vendor/paid-model' });
+
+    expect(env.OPENROUTER_MODEL_FALLBACKS).toEqual([
+      'recursive/flint-v1.0:free',
+      'nvidia/nemotron-3.5-super-vl:free',
+    ]);
+    expect(env.OPENROUTER_MODEL_FALLBACKS).not.toContain('vendor/paid-model');
+  });
 });

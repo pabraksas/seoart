@@ -173,6 +173,7 @@ describe('parseCompletionResponse', () => {
       promptTokens: 1_000_000,
       completionTokens: 1_000_000,
       costUsd: 2.25,
+      model: 'openai/gpt-5-mini',
     });
   });
 
@@ -183,7 +184,7 @@ describe('parseCompletionResponse', () => {
     });
     const parsed = parseCompletionResponse(body, { model: 'm' });
 
-    expect(parsed.usage).toEqual({ promptTokens: 0, completionTokens: 0, costUsd: 0 });
+    expect(parsed.usage).toEqual({ promptTokens: 0, completionTokens: 0, costUsd: 0, model: 'm' });
   });
 
   it('ошибку провайдера и битый JSON превращает в AppError', () => {
@@ -335,6 +336,7 @@ describe('createOpenRouterProvider.generate', () => {
       promptTokens: 11_024,
       completionTokens: 6_811,
       costUsd: 0,
+      model: 'particle-ai/particle-1:free',
     });
   });
 
@@ -677,23 +679,59 @@ describe('Отказ модели: повтор на запасной модел
     ]);
   });
 
-  it('число вызовов не больше трёх, даже если запасных моделей четыре', async () => {
+  it('число вызовов не больше четырёх, даже если запасных моделей пять', async () => {
     const { fetchImpl, calls } = makeFetchStub([
       { status: 429, body: 'slow down' },
       { status: 500, body: 'internal' },
       { error: new Error('socket hang up') },
+      { status: 429, body: 'и четвёртая занята' },
       { body: completionBody('эта модель уже не зовётся') },
     ]);
 
     await expect(
       createOpenRouterProvider({
         ...baseOptions,
-        fallbackModels: ['fb/1:free', 'fb/2:free', 'fb/3:free', 'fb/4:free'],
+        fallbackModels: ['fb/1:free', 'fb/2:free', 'fb/3:free', 'fb/4:free', 'fb/5:free'],
         fetchImpl,
       }).generate({ prompt: 'текст' }),
-    ).rejects.toMatchObject({ code: 'external_service_error' });
+    ).rejects.toMatchObject({ code: 'rate_limited' });
 
-    expect(calls).toHaveLength(3);
+    // Лимит `MAX_MODEL_ATTEMPTS` = 4: основная + три запасные, а не вся длина
+    // списка — иначе прогон висел бы на заведомо занятом пуле.
+    expect(calls.map((call) => modelOf(call.init))).toEqual([
+      'anthropic/claude-sonnet-4.5',
+      'fb/1:free',
+      'fb/2:free',
+      'fb/3:free',
+    ]);
+  });
+
+  // Цепочка из живой конфигурации: основная, две бесплатные запасные и платный
+  // запасной (`OPENROUTER_PAID_FALLBACK`). Именно до него должно хватить попыток,
+  // когда бесплатный пул закрыт 429-м целиком.
+  it('цепочка из четырёх моделей доезжает до платного запасного', async () => {
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'free pool rate limited' },
+      { status: 429, body: 'free pool rate limited' },
+      { status: 429, body: 'free pool rate limited' },
+      { body: pricedBody('Ответил платный запасной', 0.0004, 'deepseek/deepseek-v4.1-flash-1017') },
+    ]);
+
+    const result = await createOpenRouterProvider({
+      ...baseOptions,
+      fallbackModels: ['fb/free-1:free', 'fb/free-2:free', 'deepseek/deepseek-v4.1-flash-1017'],
+      fetchImpl,
+    }).generate({ prompt: 'текст' });
+
+    expect(calls.map((call) => modelOf(call.init))).toEqual([
+      'anthropic/claude-sonnet-4.5',
+      'fb/free-1:free',
+      'fb/free-2:free',
+      'deepseek/deepseek-v4.1-flash-1017',
+    ]);
+    expect(result.text).toBe('Ответил платный запасной');
+    expect(result.model).toBe('deepseek/deepseek-v4.1-flash-1017');
+    expect(result.usage.costUsd).toBe(0.0004);
   });
 
   // ── Что повторять нельзя ────────────────────────────────────────────────
@@ -798,6 +836,7 @@ describe('Отказ модели: повтор на запасной модел
       promptTokens: 2000,
       completionTokens: 800,
       costUsd: 0.0042,
+      model: 'openai/gpt-5-mini',
     });
   });
 
@@ -829,7 +868,76 @@ describe('Отказ модели: повтор на запасной модел
     });
 
     expect(result.model).toBe('fallback/one:free');
-    expect(result.usage).toEqual({ promptTokens: 900, completionTokens: 100, costUsd: 0 });
+    expect(result.usage).toEqual({
+      promptTokens: 900,
+      completionTokens: 100,
+      costUsd: 0,
+      model: 'fallback/one:free',
+    });
+  });
+
+  // ── Атрибуция модели в самом учёте (`usage.model`) ──────────────────────
+
+  it('usage несёт id модели из ответа роутера, а не запрошенной модели', () => {
+    // Роутер подставил свою модель: строка журнала должна остаться под ней.
+    const parsed = parseCompletionResponse(
+      pricedBody('ok', 0.005464, 'deepseek/deepseek-v4.1-flash-1017'),
+      { model: 'baidu/ernie-5.5-flash-preview:free' },
+    );
+
+    expect(parsed.model).toBe('deepseek/deepseek-v4.1-flash-1017');
+    expect(parsed.usage.model).toBe('deepseek/deepseek-v4.1-flash-1017');
+    expect(parsed.usage.costUsd).toBe(0.005464);
+  });
+
+  it('fallback: usage.model — модель успешной попытки, её же cost и токены', async () => {
+    // Основная модель и первая запасная подвели; ответила вторая, платная.
+    const { fetchImpl, calls } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      { body: emptyTextBody('fallback/one:free') },
+      { body: pricedBody('ok', 0.005464, 'deepseek/deepseek-v4.1-flash-1017') },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generate({
+      prompt: 'текст',
+      model: 'baidu/ernie-5.5-flash-preview:free',
+    });
+
+    expect(calls).toHaveLength(3);
+    expect(modelOf(calls[2]?.init)).toBe('fallback/two:free');
+    expect(result.usage).toEqual({
+      promptTokens: 2000,
+      completionTokens: 800,
+      costUsd: 0.005464,
+      model: 'deepseek/deepseek-v4.1-flash-1017',
+    });
+  });
+
+  it('usage.model попадает и в structured-ответ (шаги пайплайна пишут usage как есть)', async () => {
+    const { fetchImpl } = makeFetchStub([
+      { status: 429, body: 'slow down' },
+      {
+        body: JSON.stringify({
+          model: 'deepseek/deepseek-v4.1-flash-1017',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: '{"ok":true}' },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 400, completion_tokens: 90, cost: 0.0009 },
+        }),
+      },
+    ]);
+
+    const result = await createOpenRouterProvider({ ...baseOptions, fetchImpl }).generateStructured(
+      { prompt: 'верни json', model: 'baidu/ernie-5.5-flash-preview:free' },
+      { parse: (data: unknown) => data as { ok: boolean } },
+    );
+
+    expect(result.object).toEqual({ ok: true });
+    expect(result.usage.model).toBe('deepseek/deepseek-v4.1-flash-1017');
   });
 
   // ── Журнал переключения ─────────────────────────────────────────────────

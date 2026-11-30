@@ -261,6 +261,8 @@ export interface SchedulerPorts {
 /** Чем закончился разбор одного проекта. */
 export type ProjectTickOutcome =
   | 'scheduled'
+  /** Транзакция прошла, а очередь задачу не приняла: статья откатана в `failed`, кредит возвращён. */
+  | 'enqueue_failed'
   | 'no_ideas'
   | 'no_credits'
   | 'no_budget'
@@ -528,10 +530,80 @@ async function pickTopicForTick(
 }
 
 /**
- * Один проект: бюджет → идея → slug → статья + кредит + задача → новый слот.
+ * Постановка задачи уже закоммиченной статьи и компенсация, если очередь
+ * не ответила.
  *
- * Транзакцию со списанием делает `repo.scheduleArticle`; постановка задачи в
- * очередь происходит внутри неё, поэтому кредит без задачи не остаётся.
+ * Порядок «сначала коммит, потом очередь» принципиальный: задача, поставленная
+ * внутри транзакции `scheduleArticle`, доставалась воркеру через 20 мс — он
+ * поднимал свою транзакцию, не видел строку статьи и писал «статьи нет …
+ * пропускаю». Статья при этом оставалась в `generating` навсегда, кредит —
+ * списанным, `step_runs` — пустым.
+ *
+ * Обратная сторона медали: между коммитом и очередью есть окно, в котором
+ * очередь может отказать (Redis лег). Тогда кредит возвращает
+ * `repo.failScheduledArticle`, а статья становится `failed` — честный провал
+ * вместо вечно висящей генерации.
+ */
+async function enqueueScheduledArticle(
+  ports: SchedulerPorts,
+  input: {
+    readonly project: DueProject;
+    readonly articleId: string;
+    readonly topic: TickTopic;
+    readonly slug: string;
+    readonly freeOnly: boolean;
+    readonly nextRunAt: Date;
+  },
+): Promise<ProjectTickOutcome> {
+  const { project, articleId, topic, slug, freeOnly, nextRunAt } = input;
+  const log = ports.log ?? ((message: string): void => console.log(message));
+  const errorLog = ports.errorLog ?? ((message: string): void => console.error(message));
+  const origin = topic.kind === 'headline' ? 'headline' : 'идея';
+
+  try {
+    const enqueued = await enqueueArticleGenerate(ports.queue, {
+      articleId,
+      projectId: project.id,
+      // Решение о моделях живёт в задаче: обработчик может начаться через
+      // минуту, в другой процесс и с другим остатком бюджета.
+      ...(freeOnly ? { freeOnly: true } : {}),
+    });
+    const label = enqueued.outcome === 'queued' ? 'поставлена задача' : 'задача уже в очереди';
+    log(
+      `scheduler: «${project.name}» → ${label} ${enqueued.jobId} (статья ${articleId}, slug «${slug}», ` +
+        `${origin} «${topic.title}», ${freeOnly ? 'бесплатные модели' : 'обычные модели'}); ` +
+        `следующий слот ${nextRunAt.toISOString()}`,
+    );
+    return 'scheduled';
+  } catch (error: unknown) {
+    errorLog(
+      `scheduler: «${project.name}» — статья ${articleId} закоммичена, но очередь ` +
+        `не приняла задачу: ${describeError(error)} — возвращаю кредит`,
+    );
+  }
+
+  try {
+    const compensation = await ports.repo.failScheduledArticle(articleId, project.accountId);
+    const credit = compensation.refunded ? 'кредит возвращен' : 'кредит не возвращен';
+    const status = compensation.marked ? 'статья → failed' : 'статья уже не generating, не трогаю';
+    log(`scheduler: «${project.name}» — компенсация для статьи ${articleId}: ${status}, ${credit}`);
+  } catch (compensationError: unknown) {
+    errorLog(
+      `scheduler: «${project.name}» — компенсация НЕ прошла для статьи ${articleId}: ` +
+        `${describeError(compensationError)} — статья осталась в generating со списанным ` +
+        'кредитом, нужен ручной разбор',
+    );
+  }
+
+  return 'enqueue_failed';
+}
+
+/**
+ * Один проект: бюджет → идея → slug → статья + кредит + новый слот → задача.
+ *
+ * Транзакцию со списанием делает `repo.scheduleArticle`, а задачу в очередь
+ * ставит `enqueueScheduledArticle` — уже после коммита и с компенсацией, если
+ * очередь отказала (см. её комментарий про гонку 21 мс).
  *
  * Денежный бюджет проверяется первым — до темы тика и до транзакции. Причина не
  * в экономии запросов, а в обещании политики `pause`: «бюджет кончился» должно
@@ -592,43 +664,36 @@ export async function tickProject(
     ...(isHeadline ? { customHeadline: topic.title, headlineId, ...(isNews ? { isNews: true as const } : {}) } : {}),
     nextRunAt: next,
     at,
-    afterInsert: async (articleId: string): Promise<void> => {
-      const enqueued = await enqueueArticleGenerate(ports.queue, {
-        articleId,
-        projectId: project.id,
-        // Решение о моделях живёт в задаче: обработчик может начаться через
-        // минуту, в другой процесс и с другим остатком бюджета.
-        ...(freeOnly ? { freeOnly: true } : {}),
-      });
-      const label = enqueued.outcome === 'queued' ? 'поставлена задача' : 'задача уже в очереди';
-      const origin = isHeadline ? 'headline' : 'идея';
-      log(
-        `scheduler: «${project.name}» → ${label} ${enqueued.jobId} (статья ${articleId}, slug «${slug}», ` +
-          `${origin} «${topic.title}», ${freeOnly ? 'бесплатные модели' : 'обычные модели'}); ` +
-          `следующий слот ${next.toISOString()}`,
-      );
-    },
   });
 
-  if (result.ok) {
-    return 'scheduled';
-  }
+  if (!result.ok) {
+    if (result.reason === 'insufficient_credits') {
+      const retryAt = new Date(at.getTime() + (ports.noCreditsRetryMs ?? NO_CREDITS_RETRY_MS));
+      await ports.repo.shiftNextRun(project.id, retryAt);
+      log(
+        `scheduler: проект «${project.name}» — кредиты кончились, статья не создана; ` +
+          `вернёмся к ${retryAt.toISOString()}`,
+      );
+      return 'no_credits';
+    }
 
-  if (result.reason === 'insufficient_credits') {
-    const retryAt = new Date(at.getTime() + (ports.noCreditsRetryMs ?? NO_CREDITS_RETRY_MS));
-    await ports.repo.shiftNextRun(project.id, retryAt);
     log(
-      `scheduler: проект «${project.name}» — кредиты кончились, статья не создана; ` +
-        `вернёмся к ${retryAt.toISOString()}`,
+      `scheduler: проект «${project.name}» — пропускаю (${result.reason}): ` +
+        `слот уже обработан другим тиком или статья по идее уже есть`,
     );
-    return 'no_credits';
+    return result.reason === 'stale_slot' ? 'stale_slot' : 'duplicate';
   }
 
-  log(
-    `scheduler: проект «${project.name}» — пропускаю (${result.reason}): ` +
-      `слот уже обработан другим тиком или статья по идее уже есть`,
-  );
-  return result.reason === 'stale_slot' ? 'stale_slot' : 'duplicate';
+  // Транзакция закоммичена: статью видят все соединения, поэтому очередь —
+  // сейчас, а не внутри `scheduleArticle`.
+  return await enqueueScheduledArticle(ports, {
+    project,
+    articleId: result.articleId,
+    topic,
+    slug,
+    freeOnly,
+    nextRunAt: next,
+  });
 }
 
 /**

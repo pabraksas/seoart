@@ -24,7 +24,7 @@ import {
   type PipelineDeps,
   type StepName,
 } from '@seobot/agents';
-import { getEnv, type Env } from '@seobot/shared';
+import { getEnv, isFreeModel, type Env } from '@seobot/shared';
 
 /** Регион выдачи DuckDuckGo (`kl`): по языку проекта, иначе DDG решает сам. */
 export function serpRegion(language: string): string | undefined {
@@ -68,10 +68,41 @@ export interface LlmModelChoice {
   readonly strongModel?: string;
   readonly fastModel?: string;
   /**
-   * Запасные модели. В бесплатном режиме — пустой список: он и запрещает
-   * платный fallback, к которому провайдер иначе ушёл бы по `OPENROUTER_MODEL_FALLBACKS`.
+   * Запасные модели цепочки в порядке обхода: сначала бесплатные из
+   * `OPENROUTER_MODEL_FALLBACKS`, в обычном режиме следом — платный запасной
+   * `OPENROUTER_PAID_FALLBACK`. В `freeOnly` платного нет никогда.
+   *
+   * Список всегда конкретный (не `undefined`): провайдер толкует `undefined`
+   * как «возьми из окружения», а окружение не знает, в каком режиме сейчас
+   * прогон — у бюджета каждого аккаунта свой остаток.
    */
   readonly fallbackModels?: readonly string[];
+}
+
+/**
+ * Цепочка запасных моделей: бесплатные из окружения + платный запасной в конце.
+ *
+ * Отдельная чистая функция потому, что здесь встречаются два правила: «повтор
+ * на 429 обязан быть» и «платная модель — только когда бюджет тарифа это
+ * позволяет». Дубли выбрасываются: повтор той же модели — это гарантированно
+ * тот же 429, а attempts (их четыре) провайдер тратит впустую.
+ */
+export function fallbackModelChain(env: Env, options: DepsOptions = {}): string[] {
+  const configured = (env.OPENROUTER_MODEL_FALLBACKS ?? [])
+    .map((model) => model.trim())
+    .filter((model) => model !== '');
+
+  // В режиме исчерпанного бюджета платный запасной отрезается целиком: даже
+  // если оператор добавил платную модель в OPENROUTER_MODEL_FALLBACKS.
+  if (options.freeOnly === true) {
+    return [...new Set(configured.filter(isFreeModel))];
+  }
+
+  const paid = env.OPENROUTER_PAID_FALLBACK?.trim() ?? '';
+  if (paid === '') {
+    return [...new Set(configured)];
+  }
+  return [...new Set([...configured, paid])];
 }
 
 /**
@@ -79,21 +110,23 @@ export interface LlmModelChoice {
  *
  * Отдельная чистая функция — потому что это единственное место, где режим
  * превращается в конкретные id моделей, и его надо уметь проверить без сети.
- * В бесплатном режиме `fallbackModels` пустой списком, а не `undefined`:
- * `undefined` провайдер толкует как «возьми из окружения», то есть платный
- * запас, которого при исчерпанном бюджете быть не должно.
+ * В бесплатном режиме берутся `FREE_MODEL_*` и только `:free`-запасные:
+ * платный запасной при исчерпанном бюджете означал бы молчаливый расход
+ * денег, которых по обещанию клиента уже нет.
  */
 export function llmModelChoice(env: Env, options: DepsOptions = {}): LlmModelChoice {
+  const fallbackModels = fallbackModelChain(env, options);
   if (options.freeOnly === true) {
     return {
       strongModel: env.FREE_MODEL_STRONG,
       fastModel: env.FREE_MODEL_FAST,
-      fallbackModels: [],
+      fallbackModels,
     };
   }
   return {
     ...(env.OPENROUTER_MODEL_STRONG === undefined ? {} : { strongModel: env.OPENROUTER_MODEL_STRONG }),
     ...(env.OPENROUTER_MODEL_FAST === undefined ? {} : { fastModel: env.OPENROUTER_MODEL_FAST }),
+    fallbackModels,
   };
 }
 
@@ -105,9 +138,11 @@ export function llmModelChoice(env: Env, options: DepsOptions = {}): LlmModelCho
  * от `process.env`).
  *
  * `options.freeOnly` — режим исчерпанного бюджета: вместо платных
- * `OPENROUTER_MODEL_*` берём `FREE_MODEL_*` и запрещаем платный запасной путь
- * (см. `llmModelChoice`). Иначе провайдер при 429 ушёл бы в
- * `OPENROUTER_MODEL_FALLBACKS` и потратил бы деньги, которых по бюджету уже нет.
+ * `OPENROUTER_MODEL_*` берём `FREE_MODEL_*`, а в запасные попадают только
+ * `:free`-модели (см. `fallbackModelChain`). Иначе провайдер при 429 ушёл бы в
+ * платный запас и потратил бы деньги, которых по бюджету уже нет. В обычном
+ * режиме цепочка длиннее на один шаг: последней пробуется платная
+ * `OPENROUTER_PAID_FALLBACK` — дешёвая, когда бесплатный пул закрыт 429-м.
  */
 export function buildPipelineDeps(
   language: string,

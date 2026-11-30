@@ -14,11 +14,18 @@
  * Ни провайдеры, ни база здесь не создаются: всё приходит через `ports`,
  * поэтому оркестацию можно прогнать в тесте с заглушками — без БД, сети и ключей.
  *
- * О деньгах здесь два решения. Каждому вызову модели считается клиентская цена
+ * Одно исключение из «возвращаем результат, а не бросаем» — статья, которой в
+ * базе нет (см. `skipOrRetryNotFound`): пока у задачи есть попытки, это бросок,
+ * чтобы BullMQ повторил прогон, а не чтобы статья тихо осталась в `generating`.
+ *
+ * О деньгах здесь три решения. Каждому вызову модели считается клиентская цена
  * (`cost_usd` + наценка) и пишется в `llm_calls.client_cost_usd` — независимо от
- * того, включён ли бюджетный режим. И второй: `freeOnly` из задачи («денежный
+ * того, включён ли бюджетный режим. Второе: `freeOnly` из задачи («денежный
  * бюджет исчерпан») уходит и в `buildDeps` (бесплатные модели вместо платных),
- * и в `modelLabel` (в журнале оказывается та модель, что реально работала).
+ * и в `modelLabel` (подпись шага для журнала). И третье: строку журнала подписывает
+ * модель из ответа провайдера (`usage.model`), а `modelLabel` — только запасной
+ * вариант, когда ответа модели нет. Иначе прогон, уехавший с платной запасной
+ * модели, записывался бы под бесплатной запрошенной и обнулял клиентскую цену.
  */
 
 import {
@@ -85,7 +92,11 @@ export interface ArticleGeneratePorts {
    * модели вместо платных, когда бюджет исчерпан.
    */
   readonly buildDeps: (language: string, options: DepsOptions) => PipelineDeps;
-  /** Подпись модели для `llm_calls` — та, что реально запрошена в этом режиме. */
+  /**
+   * Подпись модели шага для `llm_calls`, когда провайдер не назвал её в учёте:
+   * та, что реально запрошена в этом режиме (`freeOnly`). Модель из ответа
+   * провайдера (`usage.model`) важнее этой подписи.
+   */
   readonly modelLabel: (step: StepName, options: DepsOptions) => string;
   /**
    * Наценка к реальной стоимости, процентов сверху (`CLIENT_MARKUP_PERCENT`).
@@ -177,6 +188,50 @@ export function versionContent(
 }
 
 /**
+ * «Статьи нет» — повторить задачу или сдаться.
+ *
+ * Раньше эта ветка срабатывала на ровном месте из-за гонки: задачу ставили
+ * внутри транзакции создания статьи, и воркер успевал стартнуть до коммита.
+ * Теперь постановка идёт после коммита, поэтому не найденная строка — это
+ * либо отставание чтения (реплика/пул соединений), либо статью действительно
+ * удалили.
+ *
+ * Пока попытки есть, бросаем `AppError` с кодом `not_found`: обработчик
+ * очереди (`createArticleGenerateProcessor`) не ловит исключения, и BullMQ
+ * повторяет задачу с паузой из `RETRY_DELAYS_MS` (30 с → 2 мин). Молчаливый
+ * `skipped` на первой же попытке означал бы «генерация не началась, и никто
+ * не вернётся».
+ *
+ * На последней попытке — штатный `skipped`, как было: удалённую статью или
+ * задачу из другой базы повторять бессмысленно, а исключение оставило бы
+ * задачу в `failed` там, где ничего не сломалось.
+ */
+async function skipOrRetryNotFound(
+  articleId: string,
+  attempt: number,
+  maxAttempts: number,
+  ports: ArticleGeneratePorts,
+): Promise<ArticleGenerateOutcome> {
+  const errorLog = ports.errorLog ?? ((message: string): void => console.error(message));
+
+  if (!isFinalAttempt(attempt, maxAttempts)) {
+    errorLog(
+      `generate ${articleId}: статьи нет, попытка ${attempt}/${maxAttempts} — повторяю задачу, ` +
+        'вдруг чтение отстало от записи',
+    );
+    throw new AppError('not_found', `Статья ${articleId} не найдена — нужна повторная попытка`, {
+      details: { articleId, attempt, maxAttempts, reason: 'not_found' },
+    });
+  }
+
+  errorLog(
+    `generate ${articleId}: статьи нет и попытки кончились (удалена или задача из другой базы) ` +
+      '— пропускаю',
+  );
+  return { status: 'skipped', articleId, reason: 'not_found' };
+}
+
+/**
  * Одна генерация статьи. Возвращает результат, а не бросает исключение, кроме
  * случая «попыток ещё есть»: тогда исключение нужно, чтобы BullMQ повторил
  * задачу с паузой (см. `createArticleGenerateWorker`).
@@ -214,8 +269,7 @@ export async function processArticleGenerate(
 
   const article = await ports.repo.loadArticle(articleId);
   if (article === null) {
-    log(`generate ${articleId}: статьи нет (удалена или задача из другой базы) — пропускаю`);
-    return { status: 'skipped', articleId, reason: 'not_found' };
+    return await skipOrRetryNotFound(articleId, attempt, maxAttempts, ports);
   }
   if (input.projectId !== undefined && input.projectId !== article.projectId) {
     errorLog(
@@ -281,18 +335,25 @@ export async function processArticleGenerate(
       if (event.usage.length === 0) {
         return;
       }
-      const model = ports.modelLabel(event.step, depsOptions);
+      // Подпись шага — запасной вариант: у части источников учёта модели нет.
+      const stepModel = ports.modelLabel(event.step, depsOptions);
       await ports.repo.insertLlmCalls(
-        event.usage.map((usage) => ({
-          accountId: article.accountId,
-          projectId: article.projectId,
-          articleId,
-          step: event.step,
-          model,
-          usage,
-          clientCostUsd: clientCostForModelUsd(model, usage.costUsd, markupPercent),
-          markupPercent: isFreeModel(model) ? 0 : markupPercent,
-        })),
+        event.usage.map((usage) => {
+          // Модель из ответа провайдера важнее запрошенной: при fallback на
+          // запасную модель строка должна остаться под реально ответившей,
+          // иначе `:free`-id обнулит цену за платный ответ.
+          const model = usage.model ?? stepModel;
+          return {
+            accountId: article.accountId,
+            projectId: article.projectId,
+            articleId,
+            step: event.step,
+            model,
+            usage,
+            clientCostUsd: clientCostForModelUsd(model, usage.costUsd, markupPercent),
+            markupPercent: isFreeModel(model) ? 0 : markupPercent,
+          };
+        }),
       );
     },
   };
