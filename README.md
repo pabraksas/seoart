@@ -1,6 +1,6 @@
-# seobot — AI-агент для SEO-блога (аналог SEObot)
+# seoart
 
-SaaS: клиент вводит URL своего сайта — продукт краулит сайт, собирает идеи и ключевые слова, строит контент-план и генерирует SEO-статьи, которые клиент забирает через REST API. Детали — в [`docs/design/mvp-design.md`](docs/design/mvp-design.md), термины — в [`CONTEXT.md`](CONTEXT.md), архитектурные решения — в [`docs/adr/`](docs/adr/).
+AI-агент для SEO-блога (SaaS): клиент вводит URL своего сайта — продукт краулит сайт, собирает идеи и ключевые слова, строит контент-план и генерирует SEO-статьи, которые клиент забирает через REST API. Детали — в [`docs/design/mvp-design.md`](docs/design/mvp-design.md), термины — в [`CONTEXT.md`](CONTEXT.md), архитектурные решения — в [`docs/adr/`](docs/adr/).
 
 Стек: TypeScript-монорепо (Next.js + BullMQ + PostgreSQL + Redis), pnpm-workspaces.
 
@@ -117,24 +117,4 @@ docker compose -f docker-compose.dev.yml exec postgres psql -U seobot -d seobot 
 ### Где смотреть результат
 
 - `/app/projects/:id` → «Контент-план»: идеи из пайплайна;
-- `/app/projects/:id` → «Статьи»: статусы `planned → generating → review`;
-  «Одобрить» переводит статью в `ready`, после чего она видна снаружи;
-- публичный API `GET /api/v1/articles` с заголовком `x-api-key` — только
-  готовые статьи; ключ создаётся в `/app/settings` и показывается **один раз**
-  (в модалке);
-- логи: `docker logs seobot-worker` и `docker logs seobot-scheduler`
-  (или `pnpm logs`).
-
-### Куда статья НЕ попадает
-
-На сайт клиента статья **не публикуется автоматически** — это pull-модель:
-ваш клиент (сайт, CMS) сам опрашивает `/api/v1/articles` и показывает статьи
-сам. Пример такого клиента — `examples/nextjs-client`. Push-адаптеры CMS — в
-roadmap (этап M4).
-
-### Быстрая проверка по БД
-
-```bash
-docker compose -f docker-compose.dev.yml exec postgres psql -U seobot -d seobot \
-  -c "SELECT status, COUNT(*) FROM articles GROUP BY status ORDER BY status;"
-```
+- `/app/articles`: черновик/статья с шагами прогона.
