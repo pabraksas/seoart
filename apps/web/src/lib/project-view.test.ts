@@ -7,6 +7,8 @@ import {
   formatUsd,
   ideaStatusKey,
   isApprovable,
+  isSuccessBanner,
+  projectBannerKey,
 } from './project-view';
 
 describe('articleStatusKey', () => {
@@ -83,5 +85,35 @@ describe('formatDateTime', () => {
 
   it('returns dash for null', () => {
     expect(formatDateTime(null)).toBe('—');
+  });
+});
+
+describe('projectBannerKey', () => {
+  it('узнаёт флаги успеха обеих кнопок', () => {
+    expect(projectBannerKey({ started: '1' })).toBe('started');
+    expect(projectBannerKey({ approved: '1' })).toBe('approved');
+  });
+
+  it('ошибку ставит выше флага успеха', () => {
+    expect(projectBannerKey({ error: 'approve_conflict', approved: '1' })).toBe('approveConflict');
+    expect(projectBannerKey({ error: 'insufficient_credits', started: '1' })).toBe(
+      'insufficientCredits',
+    );
+    expect(projectBannerKey({ error: 'project_not_found' })).toBe('projectNotFound');
+  });
+
+  it('без флагов и с незнакомым кодом баннера нет', () => {
+    expect(projectBannerKey({})).toBeNull();
+    expect(projectBannerKey({ error: 'made-up', started: '1' })).toBe('started');
+    expect(projectBannerKey({ started: '0', approved: '0' })).toBeNull();
+  });
+
+  it('успех — зелёный, ошибки — янтарные', () => {
+    expect(isSuccessBanner('started')).toBe(true);
+    expect(isSuccessBanner('approved')).toBe(true);
+    expect(isSuccessBanner('approveConflict')).toBe(false);
+    expect(isSuccessBanner('insufficientCredits')).toBe(false);
+    expect(isSuccessBanner('projectNotFound')).toBe(false);
+    expect(isSuccessBanner(null)).toBe(false);
   });
 });

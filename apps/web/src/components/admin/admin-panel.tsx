@@ -27,7 +27,6 @@ import { adminErrorText, fill, type AdminCopy } from '@/lib/admin-copy';
 import { AccountCard } from './account-card';
 import { AccountSearch } from './account-search';
 import { LicensesSection } from './licenses-section';
-import { PlansSection } from './plans-section';
 import { CreditTxTable, LlmCallsTable } from './recent-flows';
 import { TransactionsSection } from './transactions-section';
 
@@ -45,8 +44,12 @@ interface ApiError {
 
 /**
  * Операторская панель: сводка, поиск аккаунта по почте с его карточкой, форма
- * выдачи кредитов, переключатель политики бюджета, тарифы, лицензии, заявки и
- * два журнала.
+ * выдачи кредитов, переключатель политики бюджета, лицензии, заявки и два
+ * журнала. Тарифы живут на отдельной странице `/admin/plans`.
+ *
+ * Пока аккаунт не найден, страница пустая: сверху итоги по всем аккаунтам и
+ * поле поиска, больше ничего. Так оператор не примет чужие лицензии и заявки за
+ * свои, а случайное нажатие не тронет первый попавший счёт.
  *
  * Аккаунт на странице один — его выбирают поиском, и все формы и списки
  * работают по нему: `accounts.name` это домен, три `gmail.com` им не различить,
@@ -218,10 +221,16 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
   const policyValue: BudgetPolicy = policyDraft ?? selected?.budgetPolicy ?? DEFAULT_BUDGET_POLICY;
   const canSavePolicy = isUuid(accountId) && !policySaving;
 
-  /** Сменой аккаунта снимаем несохранённый выбор политики: он про другой счёт. */
+  /**
+   * Сменой аккаунта снимаем несохранённый выбор политики: он про другой счёт.
+   * Заодно гасим плашки: «выдано 5 кредитов» относится к прежнему аккаунту и на
+   * пустой странице читалось бы как отчёт о несуществующем выборе.
+   */
   const selectAccount = (value: string): void => {
     setAccountId(value);
     setPolicyDraft(null);
+    setError(null);
+    setNotice(null);
   };
 
   /**
@@ -296,17 +305,12 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
     }
   };
 
-  /** Класс и строка поля «аккаунт»: формы показывают выбор, а не список. */
-  const accountFieldClass = (picked: boolean): string =>
-    `mt-1 block w-full rounded-md border px-3 py-2 ${
-      picked
-        ? 'border-neutral-200 bg-neutral-50 text-neutral-900'
-        : 'border-dashed border-neutral-300 bg-neutral-50 text-neutral-400'
-    }`;
-  const accountLine =
-    selected === undefined ? copy.noAccountHint : `${selected.email} · ${selected.credits}`;
-  /** Поля форм активны только вместе с выбранным аккаунтом. */
-  const formDisabled = !hasAccount || busy || policySaving;
+  /** Поле «аккаунт»: формы работают с выбранным аккаунтом, выбор — в поиске. */
+  const accountFieldClass =
+    'mt-1 block w-full rounded-md border border-neutral-200 bg-neutral-50 px-3 py-2 text-neutral-900';
+  const accountLine = `${selected?.email ?? ''} · ${selected?.credits ?? 0}`;
+  /** Поля форм активны, пока идут операции по аккаунту. */
+  const formDisabled = busy || policySaving;
 
   return (
     <div className="space-y-8">
@@ -383,206 +387,198 @@ export function AdminPanel({ initial, copy, generatedAt }: Props) {
           onSelect={selectAccount}
           copy={copy}
         />
-        <AccountCard account={selected} copy={copy} />
+        {hasAccount ? null : (
+          <p className="text-sm text-neutral-500">{copy.noAccountHint}</p>
+        )}
       </section>
 
-      <section className="space-y-3">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-neutral-800">{copy.creditsTitle}</h2>
-          <p className="max-w-2xl text-sm text-neutral-600">{copy.creditsHint}</p>
-        </div>
-
-        <form
-          onSubmit={(event) => void handleSubmit(event)}
-          className="grid gap-4 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3"
+      {error !== null ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
         >
-          <div className="space-y-1 text-sm sm:col-span-2">
-            <span className="font-medium text-neutral-800">{copy.accountLabel}</span>
-            <p className={accountFieldClass(hasAccount)}>{accountLine}</p>
-            <span className="block text-xs text-neutral-400">
-              {selected === undefined
-                ? copy.accountHint
-                : fill(copy.balanceNow, { balance: selected.credits })}
-            </span>
-          </div>
+          {error}
+        </div>
+      ) : null}
 
-          <label className="space-y-1 text-sm">
-            <span className="font-medium text-neutral-800">{copy.deltaLabel}</span>
-            <input
-              type="number"
-              step={1}
-              value={delta}
-              onChange={(event) => setDelta(event.target.value)}
-              disabled={formDisabled}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
+      {notice !== null ? (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800"
+        >
+          {notice}
+        </div>
+      ) : null}
+
+      {hasAccount ? (
+        <>
+          <AccountCard account={selected} copy={copy} />
+
+          <section className="space-y-3">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-neutral-800">{copy.creditsTitle}</h2>
+              <p className="max-w-2xl text-sm text-neutral-600">{copy.creditsHint}</p>
+            </div>
+
+            <form
+              onSubmit={(event) => void handleSubmit(event)}
+              className="grid gap-4 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3"
+            >
+              <div className="space-y-1 text-sm sm:col-span-2">
+                <span className="font-medium text-neutral-800">{copy.accountLabel}</span>
+                <p className={accountFieldClass}>{accountLine}</p>
+                <span className="block text-xs text-neutral-400">
+                  {fill(copy.balanceNow, { balance: selected?.credits ?? 0 })}
+                </span>
+              </div>
+
+              <label className="space-y-1 text-sm">
+                <span className="font-medium text-neutral-800">{copy.deltaLabel}</span>
+                <input
+                  type="number"
+                  step={1}
+                  value={delta}
+                  onChange={(event) => setDelta(event.target.value)}
+                  disabled={formDisabled}
+                  className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
+                />
+                <span className="block text-xs text-neutral-400">{copy.deltaHint}</span>
+              </label>
+
+              <label className="space-y-1 text-sm">
+                <span className="font-medium text-neutral-800">{copy.reasonLabel}</span>
+                <select
+                  value={reason}
+                  onChange={(event) => setReason(event.target.value as CreditReasonKey)}
+                  disabled={formDisabled}
+                  className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
+                >
+                  {CREDIT_REASONS.map((value) => (
+                    <option key={value} value={value}>
+                      {copy.reasons[value]}
+                    </option>
+                  ))}
+                </select>
+                <span className="block text-xs text-neutral-400">{copy.reasonHint}</span>
+              </label>
+
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={!canSubmit}
+                  className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
+                >
+                  {busy ? copy.submitting : copy.submit}
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className="space-y-3">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-neutral-800">{copy.policyTitle}</h2>
+              <p className="max-w-2xl text-sm text-neutral-600">{copy.policyHint}</p>
+            </div>
+
+            <form
+              onSubmit={(event) => void handlePolicySubmit(event)}
+              className="grid gap-4 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3"
+            >
+              <div className="space-y-1 text-sm">
+                <span className="font-medium text-neutral-800">{copy.policyAccountLabel}</span>
+                <p className={accountFieldClass}>{accountLine}</p>
+                <span className="block text-xs text-neutral-400">{copy.policyAccountHint}</span>
+              </div>
+
+              <label className="space-y-1 text-sm">
+                <span className="font-medium text-neutral-800">{copy.policyLabel}</span>
+                <select
+                  value={policyValue}
+                  onChange={(event) => setPolicyDraft(event.target.value as BudgetPolicy)}
+                  disabled={formDisabled}
+                  className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
+                >
+                  {BUDGET_POLICIES.map((value) => (
+                    <option key={value} value={value}>
+                      {copy.policies[value]}
+                    </option>
+                  ))}
+                </select>
+                <span className="block text-xs text-neutral-400">
+                  {fill(copy.policyNow, {
+                    policy: copy.policies[selected?.budgetPolicy ?? policyValue],
+                  })}
+                </span>
+              </label>
+
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={!canSavePolicy}
+                  className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
+                >
+                  {policySaving ? copy.policySubmitting : copy.policySubmit}
+                </button>
+              </div>
+
+              {selected === undefined ? null : (
+                <p className="text-xs text-neutral-500 sm:col-span-3">
+                  {fill(copy.policyBudget, {
+                    budget: formatCost(selected.budgetUsd),
+                    spent: formatCost(selected.budgetSpentUsd),
+                    left: formatCost(selected.budgetRemainingUsd),
+                  })}
+                </p>
+              )}
+            </form>
+          </section>
+
+          <section className="space-y-3">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-neutral-800">{copy.licensesTitle}</h2>
+              <p className="max-w-2xl text-sm text-neutral-600">{copy.licensesHint}</p>
+            </div>
+            <LicensesSection
+              licenses={visibleLicenses}
+              accounts={overview.accounts}
+              selectedAccountId={accountId}
+              plans={plans}
+              copy={copy}
+              onSaved={() => void reload()}
             />
-            <span className="block text-xs text-neutral-400">{copy.deltaHint}</span>
-          </label>
+          </section>
 
-          <label className="space-y-1 text-sm">
-            <span className="font-medium text-neutral-800">{copy.reasonLabel}</span>
-            <select
-              value={reason}
-              onChange={(event) => setReason(event.target.value as CreditReasonKey)}
-              disabled={formDisabled}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
-            >
-              {CREDIT_REASONS.map((value) => (
-                <option key={value} value={value}>
-                  {copy.reasons[value]}
-                </option>
-              ))}
-            </select>
-            <span className="block text-xs text-neutral-400">{copy.reasonHint}</span>
-          </label>
+          <section className="space-y-3">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-neutral-800">
+                {copy.transactions.title}
+              </h2>
+              <p className="max-w-2xl text-sm text-neutral-600">{copy.transactions.hint}</p>
+            </div>
+            <TransactionsSection
+              transactions={visibleTransactions}
+              accounts={overview.accounts}
+              selectedAccountId={accountId}
+              plans={plans}
+              copy={copy}
+              onSaved={() => void reload()}
+            />
+          </section>
 
-          <div className="flex items-end">
-            <button
-              type="submit"
-              disabled={!canSubmit}
-              className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
-            >
-              {busy ? copy.submitting : copy.submit}
-            </button>
-          </div>
-        </form>
+          <section className="space-y-3">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-neutral-800">{copy.costTitle}</h2>
+              <p className="max-w-2xl text-sm text-neutral-600">{copy.costHint}</p>
+            </div>
+            <LlmCallsTable calls={visibleCalls} copy={copy} />
+          </section>
 
-        {error !== null ? (
-          <div
-            role="alert"
-            className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
-          >
-            {error}
-          </div>
-        ) : null}
-
-        {notice !== null ? (
-          <div
-            role="status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800"
-          >
-            {notice}
-          </div>
-        ) : null}
-      </section>
-
-      <section className="space-y-3">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-neutral-800">{copy.policyTitle}</h2>
-          <p className="max-w-2xl text-sm text-neutral-600">{copy.policyHint}</p>
-        </div>
-
-        <form
-          onSubmit={(event) => void handlePolicySubmit(event)}
-          className="grid gap-4 rounded-xl border border-neutral-200 bg-white p-6 sm:grid-cols-3"
-        >
-          <div className="space-y-1 text-sm">
-            <span className="font-medium text-neutral-800">{copy.policyAccountLabel}</span>
-            <p className={accountFieldClass(hasAccount)}>{accountLine}</p>
-            <span className="block text-xs text-neutral-400">{copy.policyAccountHint}</span>
-          </div>
-
-          <label className="space-y-1 text-sm">
-            <span className="font-medium text-neutral-800">{copy.policyLabel}</span>
-            <select
-              value={policyValue}
-              onChange={(event) => setPolicyDraft(event.target.value as BudgetPolicy)}
-              disabled={formDisabled}
-              className="mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-neutral-900 disabled:opacity-50"
-            >
-              {BUDGET_POLICIES.map((value) => (
-                <option key={value} value={value}>
-                  {copy.policies[value]}
-                </option>
-              ))}
-            </select>
-            <span className="block text-xs text-neutral-400">
-              {fill(copy.policyNow, { policy: copy.policies[selected?.budgetPolicy ?? policyValue] })}
-            </span>
-          </label>
-
-          <div className="flex items-end">
-            <button
-              type="submit"
-              disabled={!canSavePolicy}
-              className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
-            >
-              {policySaving ? copy.policySubmitting : copy.policySubmit}
-            </button>
-          </div>
-
-          {selected === undefined ? null : (
-            <p className="text-xs text-neutral-500 sm:col-span-3">
-              {fill(copy.policyBudget, {
-                budget: formatCost(selected.budgetUsd),
-                spent: formatCost(selected.budgetSpentUsd),
-                left: formatCost(selected.budgetRemainingUsd),
-              })}
-            </p>
-          )}
-        </form>
-      </section>
-
-      <section className="space-y-3">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-neutral-800">{copy.plansTitle}</h2>
-          <p className="max-w-2xl text-sm text-neutral-600">{copy.plansHint}</p>
-        </div>
-        <PlansSection plans={plans} copy={copy} onSaved={() => void reloadPlans()} />
-      </section>
-
-      <section className="space-y-3">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-neutral-800">{copy.licensesTitle}</h2>
-          <p className="max-w-2xl text-sm text-neutral-600">{copy.licensesHint}</p>
-        </div>
-        <LicensesSection
-          licenses={visibleLicenses}
-          accounts={overview.accounts}
-          selectedAccountId={accountId}
-          plans={plans}
-          copy={copy}
-          onSaved={() => void reload()}
-        />
-      </section>
-
-      <section className="space-y-3">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-neutral-800">
-            {copy.transactions.title}
-          </h2>
-          <p className="max-w-2xl text-sm text-neutral-600">{copy.transactions.hint}</p>
-        </div>
-        <TransactionsSection
-          transactions={visibleTransactions}
-          accounts={overview.accounts}
-          selectedAccountId={accountId}
-          plans={plans}
-          copy={copy}
-          onSaved={() => void reload()}
-        />
-      </section>
-
-      <section className="space-y-3">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-neutral-800">{copy.costTitle}</h2>
-          <p className="max-w-2xl text-sm text-neutral-600">{copy.costHint}</p>
-        </div>
-        {hasAccount ? (
-          <LlmCallsTable calls={visibleCalls} copy={copy} />
-        ) : (
-          <p className="text-sm text-neutral-500">{copy.noAccountHint}</p>
-        )}
-      </section>
-
-      <section className="space-y-3">
-        <h2 className="text-lg font-semibold text-neutral-800">{copy.txTitle}</h2>
-        {hasAccount ? (
-          <CreditTxTable rows={visibleCreditTransactions} copy={copy} />
-        ) : (
-          <p className="text-sm text-neutral-500">{copy.noAccountHint}</p>
-        )}
-      </section>
+          <section className="space-y-3">
+            <h2 className="text-lg font-semibold text-neutral-800">{copy.txTitle}</h2>
+            <CreditTxTable rows={visibleCreditTransactions} copy={copy} />
+          </section>
+        </>
+      ) : null}
     </div>
   );
 }

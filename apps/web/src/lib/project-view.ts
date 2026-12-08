@@ -106,3 +106,52 @@ export function formatDateTime(iso: string | null | undefined): string {
   }
   return parsed.toISOString().slice(0, 16).replace('T', ' ');
 }
+
+/**
+ * Баннер над страницей проекта: какой текст показать после POST-формы.
+ *
+ * Кнопки проекта («Сгенерировать сейчас», «Одобрить») — обычные HTML-формы,
+ * поэтому ответ — редирект 303 со флагами в URL: `?started=1`, `?approved=1`,
+ * `?error=<код>`. JSON в ответ на такую форму браузер показал бы голым текстом
+ * вместо страницы, так что флаги — единственный канал результата.
+ *
+ * Приоритет — ошибке: если и флаг успеха, и ошибка, человеку важнее узнать, что
+ * не сработало. Незнакомый код ошибки баннера не даёт: показывать «что-то
+ * пошло не так» без причины значит пугать без повода.
+ */
+export type ProjectBannerKey =
+  | 'started'
+  | 'approved'
+  | 'insufficientCredits'
+  | 'projectNotFound'
+  | 'approveConflict';
+
+export interface ProjectBannerQuery {
+  readonly error?: string | undefined;
+  readonly started?: string | undefined;
+  readonly approved?: string | undefined;
+}
+
+export function projectBannerKey(query: ProjectBannerQuery): ProjectBannerKey | null {
+  if (query.error === 'approve_conflict') {
+    return 'approveConflict';
+  }
+  if (query.error === 'insufficient_credits') {
+    return 'insufficientCredits';
+  }
+  if (query.error === 'project_not_found') {
+    return 'projectNotFound';
+  }
+  if (query.approved === '1') {
+    return 'approved';
+  }
+  if (query.started === '1') {
+    return 'started';
+  }
+  return null;
+}
+
+/** Баннер-успех (зелёный) или предупреждение/ошибка (янтарный). */
+export function isSuccessBanner(key: ProjectBannerKey | null): boolean {
+  return key === 'started' || key === 'approved';
+}

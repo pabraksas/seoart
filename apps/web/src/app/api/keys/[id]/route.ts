@@ -14,6 +14,7 @@
  */
 
 import { getDb } from '@seobot/db';
+import { revokeKey } from '@/lib/api-key';
 import { getCurrentActor } from '@/lib/session';
 
 export async function DELETE(
@@ -26,29 +27,25 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
-  const db = getDb();
-
-  // WHERE с id + account_id — чужой ключ неотличим от несуществующего.
-  // revoked_at IS NULL — повторный отзыв не проходит, идемпотентность.
-  const updated: Array<{ id: string }> = await db.$client`
-    UPDATE api_keys
-    SET revoked_at = NOW()
-    WHERE id = ${id} AND account_id = ${actor.account.id} AND revoked_at IS NULL
-    RETURNING id
-  `;
-
-  if (updated.length === 0) {
+  if (!(await revokeKey(getDb(), actor.account.id, id))) {
     return Response.json({ error: 'not_found' }, { status: 404 });
   }
 
   return new Response(null, { status: 204 });
 }
 
+/** 303: браузер после POST обязан открыть новый URL, а не кэшированный GET. */
+function redirect(location: string): Response {
+  return new Response(null, { status: 303, headers: { Location: location } });
+}
+
 /**
- * POST /api/keys/[id] — прокси на DELETE.
+ * POST /api/keys/[id] — прокси на DELETE для кнопки «Отозвать».
  *
- * HTML-формы умеют только GET и POST; кнопка «Revoke» отправляет POST с
- * `_method=DELETE` в теле. Здесь проверяем этот флаг и идем тем же путем.
+ * HTML-формы умеют только GET и POST; кнопка отправляет POST с
+ * `_method=DELETE` в теле. Отвечаем 303-редиректом на страницу настроек:
+ * JSON или пустой 204 браузер показал бы вместо страницы (белый экран), а так
+ * человек возвращается к списку ключей с баннером «отозван» или «не найден».
  */
 export async function POST(
   request: Request,
@@ -62,13 +59,19 @@ export async function POST(
       methodOverride = params.get('_method') ?? undefined;
     }
   } catch {
-    // Тело не распарсилось — дальше попробуем json.
+    // Тело не распарсилось — дальше некуда: ниже ответим 405.
   }
 
   if (methodOverride !== 'DELETE') {
     return Response.json({ error: 'not_found' }, { status: 405 });
   }
 
+  const actor = await getCurrentActor();
+  if (actor === null) {
+    return redirect('/login?error=unauthorized');
+  }
 
-  return DELETE(new Request(request.url, { method: 'DELETE' }), context);
+  const { id } = await context.params;
+  const revoked = await revokeKey(getDb(), actor.account.id, id);
+  return redirect(revoked ? '/app/settings?revoked=1' : '/app/settings?error=key_not_found');
 }

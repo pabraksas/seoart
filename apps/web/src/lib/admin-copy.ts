@@ -21,6 +21,12 @@ export interface AdminCopy {
   readonly lead: string;
   readonly backToApp: string;
 
+  /** Вкладки админки: аккаунты и тарифы живут на разных страницах. */
+  readonly adminNav: {
+    readonly accounts: string;
+    readonly plans: string;
+  };
+
   /** Подстановка {accounts}. */
   readonly totalsTitle: string;
   readonly totals: {
@@ -77,7 +83,7 @@ export interface AdminCopy {
     readonly policyLabel: string;
   };
 
-  /** Подсказка в форме без выбранного аккаунта: что сделать, чтобы она ожила. */
+  /** Подсказка под поиском, пока аккаунт не выбран: что сделать, чтобы открыть формы. */
   readonly noAccountHint: string;
 
   readonly creditsTitle: string;
@@ -85,7 +91,6 @@ export interface AdminCopy {
   /** Подстановка {balance}. */
   readonly balanceNow: string;
   readonly accountLabel: string;
-  readonly accountHint: string;
   readonly deltaLabel: string;
   readonly deltaHint: string;
   readonly reasonLabel: string;
@@ -283,6 +288,11 @@ const en: AdminCopy = {
   lead: 'Accounts, credits and the real cost of generation. Everything here is written to the database.',
   backToApp: 'Back to the app',
 
+  adminNav: {
+    accounts: 'Accounts',
+    plans: 'Plans',
+  },
+
   totalsTitle: 'Across {accounts} accounts',
   totals: {
     accounts: 'Accounts',
@@ -295,9 +305,9 @@ const en: AdminCopy = {
     margin: 'Margin',
   },
 
-  accountsTitle: 'Accounts',
+  accountsTitle: 'Account',
   accountsHint:
-    'Credits, sites, articles and three money columns: what models really cost, what we bill the client, and the difference.',
+    'Find the client by e-mail: the card, credits, budget policy, licenses and billing requests appear only for the selected account.',
   columns: {
     account: 'Account',
     credits: 'Credits',
@@ -336,7 +346,6 @@ const en: AdminCopy = {
     'One operation: the balance changes and a row appears in the ledger at the same time. A negative balance is not allowed.',
   balanceNow: 'Balance now: {balance}',
   accountLabel: 'Account',
-  accountHint: 'The client whose balance you are changing.',
   deltaLabel: 'Credits (+ or −)',
   deltaHint: 'Positive issues credits, negative writes them off. Whole numbers only.',
   reasonLabel: 'Reason',
@@ -544,6 +553,11 @@ const ru: AdminCopy = {
   lead: 'Аккаунты, кредиты и реальная себестоимость генерации. Всё отсюда пишется в базу.',
   backToApp: 'Вернуться в приложение',
 
+  adminNav: {
+    accounts: 'Аккаунты',
+    plans: 'Тарифы',
+  },
+
   totalsTitle: 'По {accounts} аккаунтам',
   totals: {
     accounts: 'Аккаунты',
@@ -556,9 +570,9 @@ const ru: AdminCopy = {
     margin: 'Разница',
   },
 
-  accountsTitle: 'Аккаунты',
+  accountsTitle: 'Аккаунт',
   accountsHint:
-    'Кредиты, сайты, статьи и три денежные колонки: что модели стоят на самом деле, что выставлено клиенту и разница между ними.',
+    'Найдите клиента по почте: карточка, кредиты, политика бюджета, лицензии и заявки появятся только для выбранного аккаунта.',
   columns: {
     account: 'Аккаунт',
     credits: 'Кредиты',
@@ -590,14 +604,13 @@ const ru: AdminCopy = {
     policyLabel: 'Политика бюджета',
   },
 
-  noAccountHint: 'Выберите аккаунт в поиске выше — форма станет активной.',
+  noAccountHint: 'Выберите аккаунт в поиске выше — остальное появится после выбора.',
 
   creditsTitle: 'Выдать или списать кредиты',
   creditsHint:
     'Одна операция: баланс меняется и строка появляется в журнале одновременно. Уйти в минус нельзя.',
   balanceNow: 'Баланс сейчас: {balance}',
   accountLabel: 'Аккаунт',
-  accountHint: 'Клиент, у которого меняем баланс.',
   deltaLabel: 'Кредиты (+ или −)',
   deltaHint: 'Плюс выдаёт кредиты, минус списывает. Только целые числа.',
   reasonLabel: 'Основание',

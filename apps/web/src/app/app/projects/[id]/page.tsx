@@ -14,6 +14,8 @@ import {
   formatUsd,
   ideaStatusKey,
   isApprovable,
+  isSuccessBanner,
+  projectBannerKey,
 } from '@/lib/project-view';
 import { AutoScheduleToggle } from './auto-schedule-toggle';
 
@@ -69,23 +71,23 @@ export default async function ProjectPage({
   const copy = dictionary.auth.project;
   const { id } = await params;
 
-  // Баннер «после действия»: статус приходит в URL, не в сессии, поэтому
-  // читаем параметр и показываем ровно один баннер — приоритет ошибке.
+  // Баннер «после действия»: результат POST-формы приходит в URL, а не в сессии.
+  // Кнопки на странице — обычные HTML-формы, поэтому роуты отвечают редиректом
+  // 303 со флагом (`?started=1`, `?approved=1`, `?error=…`), а флаг здесь
+  // превращается в баннер (см. `projectBannerKey`). Показываем ровно один баннер.
   const query = await searchParams;
   const countdownCopy = getCountdownCopy(await getLocale(query));
   const first = (key: string): string | undefined => {
     const value = query[key];
     return Array.isArray(value) ? value[0] : value;
   };
-  const error = first('error');
-  let banner: string | null = null;
-  if (error === 'insufficient_credits') {
-    banner = copy.banners.insufficientCredits;
-  } else if (error === 'project_not_found') {
-    banner = copy.banners.projectNotFound;
-  } else if (first('started') === '1') {
-    banner = copy.banners.started;
-  }
+  const bannerKey = projectBannerKey({
+    error: first('error'),
+    started: first('started'),
+    approved: first('approved'),
+  });
+  const banner = bannerKey === null ? null : copy.banners[bannerKey];
+  const successBanner = isSuccessBanner(bannerKey);
 
   const db = getDb();
   // Проект только в рамках аккаунта: чужой — не показываем, а уводим на список.
@@ -160,14 +162,14 @@ export default async function ProjectPage({
       {banner !== null ? (
         <div
           className={
-            banner === copy.banners.started
+            successBanner
               ? 'rounded-xl border border-emerald-200 bg-emerald-50 p-4'
               : 'rounded-xl border border-amber-200 bg-amber-50 p-4'
           }
           role="status"
         >
           <p className="text-sm text-neutral-800">{banner}</p>
-          {banner === copy.banners.started ? (
+          {bannerKey === 'started' || bannerKey === 'approved' ? (
             <a href="#articles" className="mt-1 inline-block text-sm font-medium text-emerald-700 underline">
               {copy.banners.viewArticles}
             </a>

@@ -537,11 +537,11 @@ export function goesNegative(balance: unknown, delta: number): boolean {
 /**
  * Поиск аккаунтов по почте: подстрока без регистра, не больше `limit` штук.
  *
- * Пустой запрос — «покажи начало списка»: полной таблицы аккаунтов на странице
- * больше нет, и без этого оператор не увидел бы ни одного варианта, пока не
- * вспомнит точную почту. Ищем только по `email`, потому что у аккаунта без
- * пользователя в `email` лежит имя (`emailOf`), и по нему аккаунт находится
- * тем же вводом. Порядок входящего списка сохраняется: он «свежие раньше».
+ * Пустой запрос — пустой ответ: страница без выбранного аккаунта остаётся
+ * пустой, и список вариантов появляется только после ввода. Ищем только по
+ * `email`, потому что у аккаунта без пользователя в `email` лежит имя
+ * (`emailOf`), и по нему аккаунт находится тем же вводом. Порядок входящего
+ * списка сохраняется: он «свежие раньше».
  */
 export function filterAccountsByEmail(
   accounts: readonly AccountView[],
@@ -549,17 +549,17 @@ export function filterAccountsByEmail(
   limit: number = ACCOUNT_SEARCH_LIMIT,
 ): AccountView[] {
   const size = toCount(limit);
-  if (size === 0) {
+  const needle = query.trim().toLowerCase();
+  if (size === 0 || needle === '') {
     return [];
   }
 
-  const needle = query.trim().toLowerCase();
   const found: AccountView[] = [];
   for (const account of accounts) {
     if (found.length >= size) {
       break;
     }
-    if (needle === '' || account.email.toLowerCase().includes(needle)) {
+    if (account.email.toLowerCase().includes(needle)) {
       found.push(account);
     }
   }

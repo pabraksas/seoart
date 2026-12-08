@@ -1,6 +1,5 @@
 import type { Metadata } from 'next';
 import { forbidden } from 'next/navigation';
-import Link from 'next/link';
 
 import { getDb } from '@seobot/db';
 import { getLocale } from '@/lib/i18n';
@@ -26,6 +25,9 @@ export const instant = false;
  * `forbidden` — что роль не та. Статус 403 рисует `src/app/forbidden.tsx`.
  * Тот же порядок проверяет и `/api/admin/*`, иначе страница была бы защитой
  * только для честного браузера.
+ *
+ * Шапка, вкладки и ссылка в приложение — в `layout.tsx` раздела; страница
+ * отдаёт только сводку и панель.
  */
 export default async function AdminPage() {
   const actor = await requireActor();
@@ -37,20 +39,5 @@ export default async function AdminPage() {
 
   const overview = await loadAdminOverview(getDb());
 
-  return (
-    <div className="mx-auto max-w-6xl space-y-8 py-8">
-      <header className="space-y-3">
-        <h1 className="text-3xl font-semibold tracking-tight">{copy.heading}</h1>
-        <p className="max-w-2xl text-neutral-600">{copy.lead}</p>
-      </header>
-
-      <AdminPanel initial={overview} copy={copy} generatedAt={new Date().toISOString()} />
-
-      <p className="text-sm text-neutral-500">
-        <Link href="/app" className="font-medium text-neutral-900 underline">
-          {copy.backToApp}
-        </Link>
-      </p>
-    </div>
-  );
+  return <AdminPanel initial={overview} copy={copy} generatedAt={new Date().toISOString()} />;
 }

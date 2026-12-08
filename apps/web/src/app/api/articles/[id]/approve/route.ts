@@ -6,13 +6,13 @@
  * из-за «внутренней» стены в наружу. Кредиты не трогаем: списание случилось
  * в момент генерации, а не публикации.
  *
- * Повторный вызов идемпотентен по статусу: article уже в ready → 409.
- *
- * Ответы:
- *   200 { id, status: 'ready' } — одобрена, видна публичному API
- *   401 { error }               — нет сессии
- *   404 { error }               — статьи нет или она чужого аккаунта
- *   409 { error }               — статус не review
+ * Ответы — 303-редиректы, а не JSON: кнопка «Одобрить» на странице проекта —
+ * обычная HTML-форма без JS, браузер после POST умеет только открыть Location,
+ * а JSON показал бы человеку голую строку `{"id":…}` на весь экран.
+ *   /app/projects/:id?approved=1              — одобрена, баннер над проектом
+ *   /app/projects/:id?error=approve_conflict  — статус уже не review (409 раньше)
+ *   /app?error=project_not_found              — статьи нет или она чужого аккаунта
+ *   /login?error=unauthorized                 — нет сессии
  */
 
 import { getDb } from '@seobot/db';
@@ -20,12 +20,18 @@ import { notifyArticleApproved } from '@seobot/auth';
 import { getCurrentActor } from '@/lib/session';
 import { deliverArticlePublished } from '@/lib/webhook-delivery';
 
-function notFound(): Response {
-  return Response.json({ error: 'not_found' }, { status: 404 });
+/** 303: браузер после POST обязан открыть новый URL, а не кэшированный GET. */
+function redirect(location: string): Response {
+  return new Response(null, { status: 303, headers: { Location: location } });
 }
 
-function conflict(): Response {
-  return Response.json({ error: 'conflict' }, { status: 409 });
+/** Статья или проект недоступны: детали не раскрываем, ведём на список сайтов. */
+function projectNotFound(): Response {
+  return redirect('/app?error=project_not_found');
+}
+
+function unauthorized(): Response {
+  return redirect('/login?error=unauthorized');
 }
 
 export async function POST(
@@ -34,16 +40,18 @@ export async function POST(
 ): Promise<Response> {
   const actor = await getCurrentActor();
   if (actor === null) {
-    return Response.json({ error: 'unauthorized' }, { status: 401 });
+    return unauthorized();
   }
 
   const { id } = await context.params;
   const db = getDb();
 
   // Статья + проект в одном запросе: и статус берём, и владение проверяем.
-  // Чужая статья неотличима от несуществующей — 404 в обоих случаях.
-  const rows: Array<{ id: string; status: string }> = await db.$client`
-    SELECT a.id, a.status
+  // Чужая статья неотличима от несуществующей — оба случая уводят на /app.
+  // project_id нужен для адреса возврата: после POST человек должен остаться
+  // на своей странице проекта, а не искать её заново.
+  const rows: Array<{ id: string; status: string; project_id: string }> = await db.$client`
+    SELECT a.id, a.status, p.id AS project_id
     FROM articles a
     JOIN projects p ON p.id = a.project_id
     WHERE a.id = ${id} AND p.account_id = ${actor.account.id}
@@ -51,11 +59,11 @@ export async function POST(
   `;
   const article = rows[0];
   if (article === undefined) {
-    return notFound();
+    return projectNotFound();
   }
 
   if (article.status !== 'review') {
-    return conflict();
+    return redirect(`/app/projects/${article.project_id}?error=approve_conflict`);
   }
 
   // published_at = NOW(): готовая статья «опубликована» в публичной модели,
@@ -69,8 +77,8 @@ export async function POST(
     RETURNING id
   `;
   if (updated.length === 0) {
-    // Статус поменялся параллельно — повторный вызов увидит 409.
-    return conflict();
+    // Статус поменялся параллельно — повторное нажатие увидит тот же баннер.
+    return redirect(`/app/projects/${article.project_id}?error=approve_conflict`);
   }
 
   // Webhook-доставка идёт до ответа: `deliverArticlePublished` сам ловит все
@@ -88,5 +96,5 @@ export async function POST(
     },
   );
 
-  return Response.json({ id, status: 'ready' }, { status: 200 });
+  return redirect(`/app/projects/${article.project_id}?approved=1`);
 }

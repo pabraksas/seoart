@@ -683,17 +683,17 @@ describe('filterAccountsByEmail', () => {
     expect(filterAccountsByEmail(accounts, 'abraksas gmail')).toHaveLength(0);
   });
 
-  it('пустой запрос — начало списка: без таблицы аккаунтов иначе не выбрать', () => {
-    expect(emails(filterAccountsByEmail(accounts, ''))).toEqual(emails(accounts));
-    expect(emails(filterAccountsByEmail(accounts, '   '))).toEqual(emails(accounts));
+  it('пустой запрос — пустой ответ: список появляется только после ввода', () => {
+    expect(filterAccountsByEmail(accounts, '')).toEqual([]);
+    expect(filterAccountsByEmail(accounts, '   ')).toEqual([]);
   });
 
   it('лимит режет хвост, по умолчанию — десять штук', () => {
     const many = Array.from({ length: 15 }, (_, index) => account(`user${index}@example.com`, 'e'));
 
-    expect(filterAccountsByEmail(many, '')).toHaveLength(ACCOUNT_SEARCH_LIMIT);
+    expect(filterAccountsByEmail(many, 'user')).toHaveLength(ACCOUNT_SEARCH_LIMIT);
     expect(ACCOUNT_SEARCH_LIMIT).toBe(10);
-    expect(emails(filterAccountsByEmail(many, '', 2))).toEqual([
+    expect(emails(filterAccountsByEmail(many, 'user', 2))).toEqual([
       'user0@example.com',
       'user1@example.com',
     ]);

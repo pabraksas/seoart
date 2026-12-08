@@ -23,8 +23,8 @@ interface Props {
  * вводят, а не ищут глазами: подстрока без регистра, не больше
  * `ACCOUNT_SEARCH_LIMIT` строк, выбор один на всю страницу.
  *
- * Пустой запрос показывает начало списка: иначе оператор, который не помнит
- * почту наизусть, не увидел бы ни одного варианта.
+ * Пустой запрос не показывает ничего: пока аккаунт не выбран, страница пустая —
+ * только итоги по всем аккаунтам и это поле.
  */
 export function AccountSearch({ accounts, selectedId, onSelect, copy }: Props) {
   const [query, setQuery] = useState('');
@@ -36,6 +36,8 @@ export function AccountSearch({ accounts, selectedId, onSelect, copy }: Props) {
     [accounts, query],
   );
   const selected = accounts.find((account) => account.id === selectedId);
+  /** Список вариантов — только после ввода: пустой запрос ничего не ищет. */
+  const showResults = open && query.trim() !== '';
 
   /** Строка результата становится выбранной почтой: поле показывает выбор. */
   const choose = (account: AccountView): void => {
@@ -83,7 +85,7 @@ export function AccountSearch({ accounts, selectedId, onSelect, copy }: Props) {
         <span className="font-medium text-neutral-800">{picker.label}</span>
         <input
           type="search"
-          aria-expanded={open}
+          aria-expanded={showResults}
           value={query}
           placeholder={picker.placeholder}
           onChange={(event) => {
@@ -97,7 +99,7 @@ export function AccountSearch({ accounts, selectedId, onSelect, copy }: Props) {
         <span className="block text-xs text-neutral-400">{picker.hint}</span>
       </label>
 
-      {open ? (
+      {showResults ? (
         <div className="space-y-1 rounded-xl border border-neutral-200 bg-white p-2">
           <p className="px-2 py-1 text-xs text-neutral-400">
             {results.length === 0

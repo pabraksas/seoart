@@ -28,6 +28,24 @@ export function hashApiKey(key: string): string {
 }
 
 /**
+ * Отзыв ключа в рамках аккаунта: `true` — ключ отозван сейчас.
+ *
+ * `false` — ключа нет, он чужой или уже отозван: WHERE с `account_id` делает
+ * чужой ключ неотличимым от несуществующего, а `revoked_at IS NULL` — повторный
+ * отзыв идемпотентным. Вынесено из роута: этим же путём идёт POST-прокси
+ * HTML-формы, и JSON-ответ `DELETE` — это та же операция.
+ */
+export async function revokeKey(db: Db, accountId: string, id: string): Promise<boolean> {
+  const updated: Array<{ id: string }> = await db.$client`
+    UPDATE api_keys
+    SET revoked_at = NOW()
+    WHERE id = ${id} AND account_id = ${accountId} AND revoked_at IS NULL
+    RETURNING id
+  `;
+  return updated.length > 0;
+}
+
+/**
  * Ищет по хэшу активный (не отозванный) ключ, обновляет `lastUsedAt`
  * и возвращает `accountId`. `null` — ключ неизвестен или отозван;
  * дальше роут отвечает 401, причину различать не нужно.

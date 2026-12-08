@@ -28,11 +28,33 @@ interface KeyRow {
  *
  * Полный ключ показывается один раз — в клиентской форме после POST.
  * В списке только `prefix` (первые 12 символов).
+ *
+ * Отзыв идёт обычной HTML-формой на `/api/keys/[id]`: роут отвечает редиректом
+ * 303 со флагом (`?revoked=1`, `?error=key_not_found`), а флаг здесь
+ * превращается в баннер. JSON в ответ на форму браузер показал бы вместо
+ * страницы.
  */
-export default async function SettingsPage() {
+export default async function SettingsPage({
+  searchParams,
+}: {
+  readonly searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const actor = await requireActor();
   const dictionary = await getDictionary();
   const copy = dictionary.auth.keys;
+
+  const query = await searchParams;
+  const first = (key: string): string | undefined => {
+    const value = query[key];
+    return Array.isArray(value) ? value[0] : value;
+  };
+  const errorFlag = first('error');
+  const banner =
+    errorFlag === 'key_not_found'
+      ? { tone: 'warn' as const, text: copy.revokeNotFoundBanner }
+      : first('revoked') === '1'
+        ? { tone: 'ok' as const, text: copy.revokedBanner }
+        : null;
 
   const rows: KeyRow[] = await getDb().$client`
     SELECT id, name, prefix, last_used_at, revoked_at
@@ -53,6 +75,19 @@ export default async function SettingsPage() {
         <h1 className="text-3xl font-semibold tracking-tight">{copy.heading}</h1>
         <p className="max-w-2xl text-neutral-600">{copy.lead}</p>
       </header>
+
+      {banner !== null ? (
+        <div
+          role="status"
+          className={
+            banner.tone === 'ok'
+              ? 'rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800'
+              : 'rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900'
+          }
+        >
+          {banner.text}
+        </div>
+      ) : null}
 
       <section className="space-y-4">
         <h2 className="text-xl font-semibold tracking-tight">{copy.createHeading}</h2>

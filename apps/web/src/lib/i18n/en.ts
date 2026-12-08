@@ -622,10 +622,13 @@ export const en = {
       approveCta: 'Approve',
       autoScheduleLabel: 'Auto schedule',
       autoScheduleHint: 'When off, the agent waits for “Generate now”.',
-      /** Баннер после редиректа «Generate now»: статусы ?started= / ?error=. */
+      /** Баннер после редиректа «Generate now» / «Approve»: ?started= / ?approved= / ?error=. */
       banners: {
         started:
           'Queued. The next scheduler tick will create the article — it will appear in the list below.',
+        approved: 'Approved: the article is ready and visible through the public API.',
+        approveConflict:
+          'That article is no longer waiting for review — the list below shows its current status.',
         insufficientCredits:
           'Not enough credits for another generation. Wait for the next period or change your plan.',
         projectNotFound: 'We could not find this project.',
@@ -716,6 +719,9 @@ export const en = {
       checkBadPrefix: 'Check failed:',
       revokeCta: 'Revoke',
       revokeConfirm: 'Revoke this key? Calls to the public API with it will stop working.',
+      /** Баннер после редиректа с формы «Revoke»: ?revoked=1 / ?error=key_not_found. */
+      revokedBanner: 'Key revoked: calls to the public API with it no longer work.',
+      revokeNotFoundBanner: 'That key is already revoked or gone — reload the list.',
       errorName: 'The name must be 3 to 60 characters.',
     },
 
