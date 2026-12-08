@@ -34,7 +34,7 @@ export const CRAWL_MAX_REDIRECTS = 5;
 
 /** Мы бот: сайт клиента должен понимать, кто к нему пришёл, и не блокировать. */
 export const CRAWL_USER_AGENT =
-  'Mozilla/5.0 (compatible; SeobotBot/0.1; +https://seobot.local/bot)';
+  'Mozilla/5.0 (compatible; SEOArtBot/0.1; +https://seoart.local/bot)';
 
 /** Типы контента, которые краулер готов разбирать как страницу. */
 const TEXT_CONTENT_RE = /^text\/(html|plain)|^application\/xhtml\+xml/i;

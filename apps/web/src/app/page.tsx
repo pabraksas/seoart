@@ -42,7 +42,9 @@ export default async function HomePage({ searchParams }: { searchParams: SearchP
   // «Open dashboard» и ведём CTA сразу в кабинет.
   const actor = await getCurrentActor();
   const isSignedIn = actor !== null;
-  const ctaHref = isSignedIn ? '/app' : '/pricing';
+  // Главное действие гостя — регистрация: цена живёт в шапке и в финальном CTA,
+  // поэтому hero не повторяет ссылку на тарифы третий раз.
+  const ctaHref = isSignedIn ? '/app' : '/register';
 
   const [articlesCount, examples] = await Promise.all([
     countPublicArticles().catch(() => null),
@@ -60,25 +62,8 @@ export default async function HomePage({ searchParams }: { searchParams: SearchP
           href={ctaHref}
           className="inline-flex rounded-md bg-neutral-900 px-5 py-3 text-sm font-medium text-white hover:bg-neutral-700"
         >
-          {isSignedIn ? copy.openDashboard : copy.cta}
+          {isSignedIn ? copy.openDashboard : dictionary.nav.register}
         </Link>
-
-        {isSignedIn ? (
-          <p className="text-sm text-neutral-600">
-            <Link href="/app" className="font-medium text-neutral-900 underline">
-              {copy.openDashboard}
-            </Link>
-          </p>
-        ) : (
-          <p className="flex items-center gap-6 text-sm text-neutral-600">
-            <Link href="/login" className="font-medium text-neutral-900 underline">
-              {dictionary.nav.login}
-            </Link>
-            <Link href="/register" className="font-medium text-neutral-900 underline">
-              {dictionary.nav.register}
-            </Link>
-          </p>
-        )}
       </section>
 
       <section className="space-y-6" aria-labelledby="home-stats">

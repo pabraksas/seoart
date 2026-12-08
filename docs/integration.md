@@ -1,16 +1,16 @@
-# SEObot — подключение сайта к публичному API
+# SEOArt — подключение сайта к публичному API
 
-SEObot пишет SEO-статьи, которые вы публикуете на своём сайте. Эта инструкция —
+SEOArt пишет SEO-статьи, которые вы публикуете на своём сайте. Эта инструкция —
 как за 10 минут:
 
 1. создать ключ в личном кабинете;
 2. проверить, что подключение работает;
 3. написать клиент (Next.js / Astro), который берёт статьи и показывает их на сайте.
 
-База публичного API — `APP_URL` вашего SEObot (в dev это `http://localhost:3000`).
+База публичного API — `APP_URL` вашего SEOArt (в dev это `http://localhost:3000`).
 Все запросы авторизуются заголовком `x-api-key`.
 
-> **Статья НЕ публикуется на вашем сайте автоматически.** SEObot — это
+> **Статья НЕ публикуется на вашем сайте автоматически.** SEOArt — это
 > «генератор»: он хранит готовые статьи в базе, а ваш сайт сам забирает их
 > через этот API (pull-модель) и рендерит. Push-адаптеры CMS (автоматическая
 > отправка в WordPress и т.п.) — в roadmap (этап M4), пока их нет.
@@ -43,7 +43,7 @@ SEObot пишет SEO-статьи, которые вы публикуете н�
     отозван;
   - `400 { "ok": false, "error": "..." }` — ошибка запроса (например, неверный
     формат);
-  - `503 { "ok": false, "error": "service_unavailable" }` — SEObot недоступен.
+  - `503 { "ok": false, "error": "service_unavailable" }` — SEOArt недоступен.
 
 Ключ не попадает в URL, логи, ответ — только в один заголовок одного запроса.
 
@@ -163,8 +163,8 @@ type Article = {
 - `400` — ошибка в параметрах. Уберите `page`/`limit` или поправьте значения.
 - `404` — статьи нет. Это не ошибка подключения; это нормальное состояние
   «статья ещё не опубликована».
-- `5xx` / network error — SEObot недоступен. Повторите с бэкоффом (например,
-  1s, 2s, 4s) и покажите «SEObot временно недоступен».
+- `5xx` / network error — SEOArt недоступен. Повторите с бэкоффом (например,
+  1s, 2s, 4s) и покажите «SEOArt временно недоступен».
 
 **Кэшируйте список статей** на 60–600 секунд: статьи появляются раз в несколько
 часов, а повторный запрос только тратит лимит.
@@ -175,8 +175,8 @@ type Article = {
 
 ```ts
 // lib/seobot.ts
-const BASE_URL = process.env.SEOBOT_URL ?? 'http://localhost:3000';
-const API_KEY = process.env.SEOBOT_API_KEY!;
+const BASE_URL = process.env.SEOART_URL ?? 'http://localhost:3000';
+const API_KEY = process.env.SEOART_API_KEY!;
 
 export async function listArticles(limit = 10, page = 0) {
   const res = await fetch(`${BASE_URL}/api/v1/articles?limit=${limit}&page=${page}`, {
@@ -184,7 +184,7 @@ export async function listArticles(limit = 10, page = 0) {
     next: { revalidate: 300 }, // кэш 5 минут
   });
   if (res.status === 401) throw new Error('invalid_api_key');
-  if (!res.ok) throw new Error(`SEObot error: ${res.status}`);
+  if (!res.ok) throw new Error(`SEOArt error: ${res.status}`);
   return res.json();
 }
 ```
@@ -208,12 +208,12 @@ export default async function BlogPage() {
 // app/blog/[slug]/page.tsx
 export const revalidate = 300;
 export default async function ArticlePage({ params }: { params: { slug: string } }) {
-  const res = await fetch(`${process.env.SEOBOT_URL}/api/v1/articles/${params.slug}`, {
-    headers: { 'x-api-key': process.env.SEOBOT_API_KEY },
+  const res = await fetch(`${process.env.SEOART_URL}/api/v1/articles/${params.slug}`, {
+    headers: { 'x-api-key': process.env.SEOART_API_KEY },
     next: { revalidate: 300 },
   });
   if (res.status === 404) notFound();
-  if (!res.ok) throw new Error(`SEObot error: ${res.status}`);
+  if (!res.ok) throw new Error(`SEOArt error: ${res.status}`);
   const article = await res.json();
   return (
     <article>
@@ -233,8 +233,8 @@ import { getCollection } from 'astro:content';
 // В Astro удобнее ходить через SSR-роут:
 // src/pages/blog/[slug].astro
 export async function getStaticPaths() {
-  const res = await fetch(`${import.meta.env.SEOBOT_URL}/api/v1/articles?limit=50`, {
-    headers: { 'x-api-key': import.meta.env.SEOBOT_API_KEY },
+  const res = await fetch(`${import.meta.env.SEOART_URL}/api/v1/articles?limit=50`, {
+    headers: { 'x-api-key': import.meta.env.SEOART_API_KEY },
   });
   const { articles } = await res.json();
   return articles.map((a: any) => ({ params: { slug: a.slug } }));

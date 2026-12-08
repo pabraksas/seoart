@@ -1,4 +1,4 @@
-# SEObot — Next.js клиент (App Router)
+# SEOArt — Next.js клиент (App Router)
 
 Минимальный пример: Next.js 16, App Router, server components, `revalidate`-кэш.
 Без установки сторонних пакетов — только Next.js API и REST.
@@ -17,17 +17,17 @@ examples/nextjs-client/
 ## Переменные окружения
 
 ```env
-# URL вашего SEObot (без завершающего слэша)
-SEOBOT_URL=http://localhost:3000
+# URL вашего SEOArt (без завершающего слэша)
+SEOART_URL=http://localhost:3000
 
 # Ключ из ЛК: Settings → API keys → Create key
-SEOBOT_API_KEY=sk_live_...
+SEOART_API_KEY=sk_live_...
 ```
 
 ## Как пользоваться
 
 1. Скопируйте `lib/seobot.ts`, `app/blog/**`, `app/sitemap.ts` в ваш Next.js проект.
-2. Задайте `SEOBOT_URL` и `SEOBOT_API_KEY` в окружении.
+2. Задайте `SEOART_URL` и `SEOART_API_KEY` в окружении.
 3. Откройте `/blog` — список статей; `/blog/<slug>` — одна статья.
 
 ## Что это делает

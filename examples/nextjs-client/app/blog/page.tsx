@@ -4,9 +4,9 @@ import { listArticles } from '../../lib/seobot';
 export const revalidate = 300;
 
 /**
- * Список статей SEObot.
+ * Список статей SEOArt.
  *
- * Server component: ходит в SEObot на сервере (ключ не уходит в браузер),
+ * Server component: ходит в SEOArt на сервере (ключ не уходит в браузер),
  * рендерит HTML. Кэш 300 секунд — статьи появляются раз в несколько часов,
  * повторный запрос тратит лимит без пользы.
  */
@@ -19,7 +19,7 @@ export default async function BlogPage() {
       <p className="text-sm text-neutral-500">{total} articles</p>
       {articles.length === 0 ? (
         <p className="rounded-xl border border-dashed border-neutral-300 p-6 text-sm text-neutral-500">
-          No articles yet. Approve the first one in SEObot and it will appear here.
+          No articles yet. Approve the first one in SEOArt and it will appear here.
         </p>
       ) : (
         <ul className="divide-y divide-neutral-200 rounded-xl border border-neutral-200">

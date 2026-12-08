@@ -1,5 +1,5 @@
 /**
- * Минимальный типизированный клиент публичного API SEObot.
+ * Минимальный типизированный клиент публичного API SEOArt.
  *
  * Только Next.js API и fetch: без сторонних пакетов. Ключ живёт в переменных
  * окружения (никогда не клиенту) и передаётся заголовком `x-api-key`.
@@ -40,8 +40,8 @@ export type ArticlesPage = {
   limit: number;
 };
 
-const BASE_URL = () => (process.env.SEOBOT_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
-const API_KEY = () => process.env.SEOBOT_API_KEY ?? '';
+const BASE_URL = () => (process.env.SEOART_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
+const API_KEY = () => process.env.SEOART_API_KEY ?? '';
 
 /** Сколько секунд Next.js кэширует ответ (ISR-реvalidate). */
 const REVALIDATE_SECONDS = 300;
@@ -57,7 +57,7 @@ async function handleErrors(response: Response): Promise<void> {
   if (response.status === 401) {
     throw new Error(body.error ?? 'invalid_api_key');
   }
-  throw new Error(`SEObot API error: ${response.status} ${body.error ?? ''}`.trim());
+  throw new Error(`SEOArt API error: ${response.status} ${body.error ?? ''}`.trim());
 }
 
 /**

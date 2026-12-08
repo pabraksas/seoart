@@ -73,7 +73,19 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
                     {dictionary.nav.logout}
                   </button>
                 </form>
-              ) : null}
+              ) : (
+                <>
+                  <Link href="/login" className="text-sm text-neutral-600 hover:text-neutral-900">
+                    {dictionary.nav.login}
+                  </Link>
+                  <Link
+                    href="/register"
+                    className="rounded-md bg-neutral-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-neutral-700"
+                  >
+                    {dictionary.nav.register}
+                  </Link>
+                </>
+              )}
             </div>
           </div>
         </header>

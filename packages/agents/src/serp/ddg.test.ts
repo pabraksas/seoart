@@ -117,7 +117,7 @@ describe('createDdgSerpProvider', () => {
     expect(calls[0]?.url).toContain('https://lite.duckduckgo.com/lite/?q=');
     expect(calls[0]?.url).toContain('kl=ru-ru');
     expect(calls[0]?.url).not.toContain('kl=us');
-    expect(calls[0]?.headers['user-agent']).toContain('SeobotBot');
+    expect(calls[0]?.headers['user-agent']).toContain('SEOArtBot');
     expect(results).toHaveLength(2);
   });
 

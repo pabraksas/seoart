@@ -138,7 +138,7 @@ export const toolsCopy: Record<Locale, ToolsCopy> = {
         formTitle: 'Keywords',
         fields: [
           { label: 'Keyword *', placeholder: 'ergonomic chair' },
-          { label: 'Brand', placeholder: 'SEObot' },
+          { label: 'Brand', placeholder: 'SEOArt' },
         ],
         runLabel: 'Generate',
         resultLabel: 'Suggestions',
@@ -262,7 +262,7 @@ export const toolsCopy: Record<Locale, ToolsCopy> = {
         formTitle: 'Ключевое слово',
         fields: [
           { label: 'Ключ *', placeholder: 'эргономичный стул' },
-          { label: 'Бренд', placeholder: 'SEObot' },
+          { label: 'Бренд', placeholder: 'SEOArt' },
         ],
         runLabel: 'Сгенерировать',
         resultLabel: 'Варианты',

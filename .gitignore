@@ -11,6 +11,9 @@ coverage/
 .env.local
 .env.*.local
 
+# локальная привязка к проекту Vercel
+.vercel/
+
 # локальное хранилище обложек (в проде — отдельный volume)
 .storage/
 

@@ -1,9 +1,9 @@
 import { listArticles } from '../lib/seobot';
 
-const BASE_URL = () => (process.env.SEOBOT_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
+const BASE_URL = () => (process.env.SEOART_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
 
 /**
- * Sitemap из списка статей SEObot.
+ * Sitemap из списка статей SEOArt.
  *
  * Next.js генерирует `sitemap.xml` на build/revalidate. Мы ходим в API
  * на сервере (ключ не уходит наружу) и отдаём только `loc`/`lastModified`.

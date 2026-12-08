@@ -7,7 +7,7 @@ import { getArticle } from '../../../lib/seobot';
 export const revalidate = 300;
 
 /**
- * Одна статья SEObot по slug.
+ * Одна статья SEOArt по slug.
  *
  * `404 article_not_found` → `notFound()` (Next.js покажет страницу 404).
  * `401 invalid_api_key` → падает с ошибкой (попросите пользователя проверить ключ).
@@ -56,7 +56,7 @@ export default async function ArticlePage({
         />
       ) : null}
 
-      {/* HTML приходит от SEObot как готовый, проверенный контент;
+      {/* HTML приходит от SEOArt как готовый, проверенный контент;
           если вы не доверяете источнику — прогоните через санитизатор. */}
       {article.html !== null ? (
         <div

@@ -61,7 +61,7 @@ export interface SerpFetchResponse {
  * «curl/8» и отвечают заглушкой, поэтому представляемся ботом проекта.
  */
 export const SERP_USER_AGENT =
-  'Mozilla/5.0 (compatible; SeobotBot/0.1; +https://seobot.local/bot)';
+  'Mozilla/5.0 (compatible; SEOArtBot/0.1; +https://seoart.local/bot)';
 
 /** Бесплатные источники тормозят; дольше этого ждать смысла нет — шаг повторится. */
 export const DEFAULT_SERP_TIMEOUT_MS = 10_000;

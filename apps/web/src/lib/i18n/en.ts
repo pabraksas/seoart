@@ -15,13 +15,13 @@ import type { AppErrorCode } from '@seobot/shared';
 
 export const en = {
   meta: {
-    title: 'SEObot — the AI agent that runs your SEO blog',
+    title: 'SEOArt — the AI agent that runs your SEO blog',
     description:
       'Point the agent at your site: it crawls the pages, builds a content plan and writes SEO articles you publish through the API.',
   },
 
   product: {
-    name: 'SEObot',
+    name: 'SEOArt',
   },
 
   nav: {
@@ -47,7 +47,6 @@ export const en = {
     heading: 'Your SEO blog runs itself',
     subheading:
       'Give the agent one URL. It studies your site, decides which topics deserve an article and writes them — you take the finished text through the API.',
-    cta: 'See pricing',
     /** Кнопка «в кабинет» для авторизованного: вместо Login/Register. */
     openDashboard: 'Open dashboard',
     howItWorksHeading: 'How it works',
@@ -189,7 +188,7 @@ export const en = {
       heading: 'Start with one article',
       text: 'One URL, one credit, no card: the trial goes through the same pipeline as a paid run, from crawl to the API response.',
       /** У авторизованного первая кнопка ведёт в кабинет — подпись берётся из `openDashboard`. */
-      primary: 'See pricing',
+      primary: 'Create account',
       secondary: 'Read the examples',
     },
   },
@@ -453,7 +452,7 @@ export const en = {
   },
 
   footer: {
-    rights: '© 2026 SEObot. All rights reserved.',
+    rights: '© 2026 SEOArt. All rights reserved.',
     terms: 'Terms',
     privacy: 'Privacy',
     /** Страницу бесплатных инструментов делает параллельная задача (план P1). */

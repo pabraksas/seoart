@@ -14,7 +14,7 @@ describe('verificationEmail', () => {
   it('собирает письмо с темой, текстом и ссылкой в тексте как есть', () => {
     const { subject, text, html } = verificationEmail({ link: 'https://example.com/verify?token=abc' });
 
-    expect(subject).toBe('Confirm your Seobot email address');
+    expect(subject).toBe('Confirm your SEOArt email address');
     expect(text).toContain('https://example.com/verify?token=abc');
     expect(html).toContain('<a href="https://example.com/verify?token=abc">');
     expect(html).toContain('<!doctype html>');
@@ -47,7 +47,7 @@ describe('passwordResetEmail', () => {
     const reset = passwordResetEmail({ link: 'https://example.com/reset?token=abc' });
     const confirm = verificationEmail({ link: 'https://example.com/verify?token=abc' });
 
-    expect(reset.subject).toBe('Reset your Seobot password');
+    expect(reset.subject).toBe('Reset your SEOArt password');
     expect(reset.subject).not.toBe(confirm.subject);
     expect(reset.text).toContain('works once');
     expect(reset.html).toContain('Choose a new password');
